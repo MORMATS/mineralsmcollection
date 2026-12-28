@@ -31,7 +31,11 @@ fi
 
 "$VENV_DIR/bin/python" -m pip install --upgrade pip
 "$VENV_DIR/bin/python" -m pip install -r requirements.txt
+if [ -n "${DATABASE_URL:-}" ] && [ -d "${UPLOAD_DIR:-/var/lib/isminerals/uploads}" ]; then
+  bash "$APP_DIR/scripts/backup_lxc.sh"
+fi
 "$VENV_DIR/bin/python" -m alembic upgrade head
+"$VENV_DIR/bin/python" -m scripts.inventory
 
 systemctl restart "$SERVICE_NAME"
 

@@ -140,9 +140,20 @@ def fitted_font_size(
     return max(min(max_font_size, max_width / width_at_one_point), 0.1)
 
 
-def _draw_label(pdf: canvas.Canvas, label: MineralLabel, x: float, y: float) -> None:
+def _draw_label(
+    pdf: canvas.Canvas, label: MineralLabel, x: float, y: float, url=None
+) -> None:
     regular_font, bold_font = _register_unicode_fonts()
-    text_width = LABEL_WIDTH - (2 * LABEL_HORIZONTAL_PADDING)
+    width = LABEL_WIDTH - (12 * mm if url else 0)
+    text_width = width - (2 * LABEL_HORIZONTAL_PADDING)
+    if url:
+        import qrcode
+        from reportlab.lib.utils import ImageReader
+
+        stream = BytesIO()
+        qrcode.make(url).save(stream, format="PNG")
+        stream.seek(0)
+        pdf.drawImage(ImageReader(stream), x + width, y + 1.5 * mm, 12 * mm, 12 * mm)
     title_size = fitted_font_size(label.title, bold_font, text_width, 7.2)
     locality_size = fitted_font_size(label.locality, regular_font, text_width, 5.4)
 
@@ -153,19 +164,21 @@ def _draw_label(pdf: canvas.Canvas, label: MineralLabel, x: float, y: float) -> 
     pdf.line(
         x + LABEL_HORIZONTAL_PADDING,
         y + 7.2 * mm,
-        x + LABEL_WIDTH - LABEL_HORIZONTAL_PADDING,
+        x + width - LABEL_HORIZONTAL_PADDING,
         y + 7.2 * mm,
     )
 
     pdf.setFillColor(HexColor("#111111"))
     pdf.setFont(bold_font, title_size)
-    pdf.drawCentredString(x + (LABEL_WIDTH / 2), y + 9.4 * mm, label.title)
+    pdf.drawCentredString(x + (width / 2), y + 9.4 * mm, label.title)
     pdf.setFillColor(HexColor("#333333"))
     pdf.setFont(regular_font, locality_size)
-    pdf.drawCentredString(x + (LABEL_WIDTH / 2), y + 3.4 * mm, label.locality)
+    pdf.drawCentredString(x + (width / 2), y + 3.4 * mm, label.locality)
 
 
-def generate_labels_pdf(labels: list[MineralLabel]) -> bytes:
+def generate_labels_pdf(
+    labels: list[MineralLabel], urls: list[str] | None = None
+) -> bytes:
     """Lay out exact 30 x 15 mm labels on centered A4 sheets."""
     output = BytesIO()
     pdf = canvas.Canvas(output, pagesize=A4, pageCompression=1)
@@ -184,7 +197,7 @@ def generate_labels_pdf(labels: list[MineralLabel]) -> bytes:
         row = page_position // LABELS_PER_ROW
         x = margin_x + (column * LABEL_WIDTH)
         y = page_height - margin_y - ((row + 1) * LABEL_HEIGHT)
-        _draw_label(pdf, label, x, y)
+        _draw_label(pdf, label, x, y, urls[index] if urls else None)
 
     pdf.save()
     return output.getvalue()
@@ -208,12 +221,14 @@ def labels_preview_html(labels: list[MineralLabel]) -> str:
               <div class="mineral-label-locality" style="font-size:{locality_size:.2f}pt">{locality}</div>
             </div>
                 """
-            ).strip().format(
-                    title_size=title_size,
-                    locality_size=locality_size,
-                    title=html.escape(label.title),
-                    locality=html.escape(label.locality),
-                )
+            )
+            .strip()
+            .format(
+                title_size=title_size,
+                locality_size=locality_size,
+                title=html.escape(label.title),
+                locality=html.escape(label.locality),
+            )
         )
 
     template = dedent(

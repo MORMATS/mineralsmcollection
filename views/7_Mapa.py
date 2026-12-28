@@ -5,14 +5,14 @@ import hashlib
 import json
 from collections import OrderedDict
 from pathlib import Path
+from src.image_utils import public_photo
 from urllib.parse import urlencode
 
 import streamlit as st
-import streamlit.components.v1 as components
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from src.crud import list_collection_map_items, option_lists
-from src.db import DATA_DIR, UPLOAD_DIR, get_session
+from src.db import DATA_DIR, get_session
 from src.item_images import ordered_images
 from src.auth import admin_unlocked
 from src.item_types import (
@@ -23,7 +23,7 @@ from src.item_types import (
 )
 from src.localities import locality_coordinate_guess, locality_label, locality_normalized_key, normalized_text_key, unmappable_reason
 from src.navigation import switch_to_admin_localities, switch_to_collection, switch_to_item
-from src.ui import escape_html, render_html, render_metric_cards, render_page_header, render_section_heading
+from src.ui import render_metric_cards, render_page_header, render_section_heading
 
 
 MAP_THUMBNAIL_DIR = DATA_DIR / "map_thumbnails"
@@ -57,8 +57,8 @@ def item_label(item) -> str:
 
 def cover_image_path(item) -> Path | None:
     for image in ordered_images(item):
-        path = UPLOAD_DIR.parent / image.file_path
-        if path.exists():
+        path = public_photo(image.file_path)
+        if path and path.is_file():
             return path
     return None
 
@@ -94,7 +94,7 @@ def save_map_thumbnail(source_path: Path, cache_path: Path) -> bool:
         return False
 
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False,max_entries=512)
 def map_thumbnail_data_uri(path_text: str, mtime_ns: int) -> str | None:
     path = Path(path_text)
     if not path.exists():
@@ -263,6 +263,8 @@ def map_marker_href(row: dict, selected_item_type: str | None) -> str:
         params["map_localidades"] = row["target_value"]
     if selected_item_type:
         params["map_tipo"] = selected_item_type
+    params["map_estado"]=sold_filter
+    params["map_mineral"]=mineral
     return "?" + urlencode(params)
 
 
@@ -756,7 +758,7 @@ def render_map(single_rows: list[dict], bubble_rows: list[dict], selected_item_t
     </html>
     """.replace("__MAP_ROWS__", map_rows_json)
 
-    components.html(map_html, height=622, scrolling=False)
+    st.iframe(map_html, height=622)
 
 
 def open_item(item_code: str) -> None:
@@ -770,14 +772,14 @@ def open_location(row: dict, selected_item_type: str | None) -> None:
         country=row["target_value"] if row["target_kind"] == "country" else None,
         locality_ids=row["target_value"] if row["target_kind"] != "country" else None,
         zone=row["label"],
-        item_type=selected_item_type,
+        item_type=selected_item_type, status=sold_filter, mineral=mineral,
     )
 
 
 render_page_header(
     "Mapa",
     "Origen de la colección",
-    "Explora minerales, fósiles y colgantes por procedencia: las burbujas agrupan lugares con varias piezas y las fotos abren fichas individuales.",
+    "Explora minerales, fósiles y colgantes por procedencia. Pulsa una zona para ver sus piezas.",
     meta=["Mapa interactivo", "Burbujas por lugar", "Filtro por tipo"],
 )
 
@@ -844,12 +846,12 @@ try:
                     for item in unmappable_items
                 ],
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
             if admin_unlocked() and st.button(
                 "Gestionar localizaciones",
                 icon=":material/edit_location_alt:",
-                use_container_width=True,
+                width="stretch",
             ):
                 switch_to_admin_localities()
 
@@ -875,9 +877,9 @@ try:
             f"{row['count']} pieza(s) · {row['type_label']} · {row['minerals']} · {row['coordinate_note']}"
         )
         if row["target_kind"] == "item":
-            if action_col.button("Abrir ficha", key=f"map_item_{row['target_value']}", use_container_width=True):
+            if action_col.button("Abrir ficha", key=f"map_item_{row['target_value']}", width="stretch"):
                 open_item(row["target_value"])
-        elif action_col.button("Ver zona", key=f"map_location_{row['target_value']}", use_container_width=True):
+        elif action_col.button("Ver zona", key=f"map_location_{row['target_value']}", width="stretch"):
             open_location(row, selected_item_type)
 finally:
     db.close()

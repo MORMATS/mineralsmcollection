@@ -44,7 +44,7 @@ def test_save_uploaded_images_rejects_corrupt_file(monkeypatch, tmp_path):
     try:
         image_utils.save_uploaded_images("MIN-0001", [FakeUpload("not-image.jpg", b"bad")])
     except image_utils.ImageUploadError as exc:
-        assert "no es una imagen valida" in str(exc)
+        assert "no es una imagen válida" in str(exc)
     else:
         raise AssertionError("Expected corrupt file to be rejected")
 

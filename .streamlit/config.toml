@@ -4,7 +4,22 @@ address = "127.0.0.1"
 port = 8501
 enableCORS = true
 enableXsrfProtection = true
-maxUploadSize = 10
+maxUploadSize = 30
+
+[theme]
+primaryColor = "#287762"
+font = "sans-serif"
+baseRadius = "0.65rem"
+
+[theme.light]
+backgroundColor = "#f8f7f2"
+secondaryBackgroundColor = "#efeee6"
+textColor = "#193b34"
+
+[theme.dark]
+backgroundColor = "#101c1b"
+secondaryBackgroundColor = "#1c2e2a"
+textColor = "#eff6ef"
 
 [browser]
 gatherUsageStats = false

@@ -7,6 +7,12 @@ data/*.db
 uploads/*
 !uploads/.gitkeep
 .venv/
+data/image_thumbnails/
+data/map_thumbnails/
+tmp_verification/
 *.log
 *.err
 migrations/versions/__pycache__/
+
+data/preview/
+.ruff_cache/

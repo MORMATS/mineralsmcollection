@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from io import BytesIO
 from typing import Iterable
 
@@ -54,6 +54,12 @@ EXPORT_HEADERS = (
     "URL del mineral",
     "Número de fotos",
     "Fecha de alta",
+    "Peso (g)",
+    "Dimensiones (mm)",
+    "Ubicación privada",
+    "Colección",
+    "Favorita",
+    "Destacada",
 )
 
 TEXT_COLUMNS = {
@@ -88,9 +94,7 @@ def _safe_text(value: object | None) -> str:
 
 def _names(values: Iterable[object]) -> str:
     return ", ".join(
-        name
-        for value in values
-        if (name := _safe_text(getattr(value, "name", "")))
+        name for value in values if (name := _safe_text(getattr(value, "name", "")))
     )
 
 
@@ -138,6 +142,12 @@ def collection_item_row(item: object) -> list[object]:
         _safe_text(mineral.source_url),
         len(item.images),
         item.created_at,
+        getattr(item, "weight_g", None),
+        *(
+            _safe_text(getattr(item, k, None))
+            for k in ("dimensions", "storage", "album")
+        ),
+        *("Sí" if getattr(item, k, False) else "No" for k in ("favorite", "featured")),
     ]
 
 
@@ -173,7 +183,9 @@ def build_collection_workbook(items: Iterable[object]) -> bytes:
         cell = sheet.cell(row=header_row, column=column_index, value=header)
         cell.fill = PatternFill("solid", fgColor="C8783E")
         cell.font = Font(name="Aptos", size=10, bold=True, color="FFFFFF")
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.alignment = Alignment(
+            horizontal="center", vertical="center", wrap_text=True
+        )
     sheet.row_dimensions[header_row].height = 34
 
     thin_border = Border(bottom=Side(style="thin", color="D8E1DC"))
@@ -186,7 +198,9 @@ def build_collection_workbook(items: Iterable[object]) -> bytes:
 
     last_row = header_row + max(len(selected_items), 1)
     if selected_items:
-        table = Table(displayName="PiezasExportadas", ref=f"A{header_row}:{last_column}{last_row}")
+        table = Table(
+            displayName="PiezasExportadas", ref=f"A{header_row}:{last_column}{last_row}"
+        )
         table.tableStyleInfo = TableStyleInfo(
             name="TableStyleMedium4",
             showFirstColumn=False,
@@ -199,7 +213,9 @@ def build_collection_workbook(items: Iterable[object]) -> bytes:
         for column_index in range(1, len(EXPORT_HEADERS) + 1):
             sheet.cell(row=header_row + 1, column=column_index, value="")
 
-    header_positions = {header: index + 1 for index, header in enumerate(EXPORT_HEADERS)}
+    header_positions = {
+        header: index + 1 for index, header in enumerate(EXPORT_HEADERS)
+    }
     for header in ("Fecha de adquisición", "Fecha de venta"):
         column = header_positions[header]
         for row in range(header_row + 1, last_row + 1):
@@ -211,18 +227,22 @@ def build_collection_workbook(items: Iterable[object]) -> bytes:
     for header in ("Precio de compra", "Precio de venta"):
         column = header_positions[header]
         for row in range(header_row + 1, last_row + 1):
-            sheet.cell(row=row, column=column).number_format = '#,##0.00 [$€-es-ES]'
+            sheet.cell(row=row, column=column).number_format = "#,##0.00 [$€-es-ES]"
 
     for header in ("Latitud", "Longitud", "Dureza mínima", "Dureza máxima"):
         column = header_positions[header]
         for row in range(header_row + 1, last_row + 1):
             sheet.cell(row=row, column=column).number_format = "0.000000"
 
-    for header in ("Enlace de compra / anuncio", "URL de la localidad", "URL del mineral"):
+    for header in (
+        "Enlace de compra / anuncio",
+        "URL de la localidad",
+        "URL del mineral",
+    ):
         column = header_positions[header]
         for row in range(header_row + 1, last_row + 1):
             cell = sheet.cell(row=row, column=column)
-            if cell.value:
+            if str(cell.value).startswith(("https://", "http://")):
                 cell.hyperlink = str(cell.value).lstrip("'")
                 cell.style = "Hyperlink"
 
@@ -238,9 +258,9 @@ def build_collection_workbook(items: Iterable[object]) -> bytes:
 
     for column_index, header in enumerate(EXPORT_HEADERS, start=1):
         default_width = max(11, min(len(header) + 3, 20))
-        sheet.column_dimensions[get_column_letter(column_index)].width = TEXT_COLUMNS.get(
-            header, default_width
-        )
+        sheet.column_dimensions[
+            get_column_letter(column_index)
+        ].width = TEXT_COLUMNS.get(header, default_width)
 
     sheet.freeze_panes = "C5"
     sheet.auto_filter.ref = f"A{header_row}:{last_column}{last_row}"

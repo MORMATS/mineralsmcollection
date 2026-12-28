@@ -1,0 +1,28 @@
+<svg viewBox="0 0 640 380" xmlns="http://www.w3.org/2000/svg">
+<defs>
+ <linearGradient id="a" x2="0.3" y2="1"><stop stop-color="#def6dd"/><stop offset=".46" stop-color="#64b4a1"/><stop offset="1" stop-color="#1b504a"/></linearGradient>
+ <linearGradient id="b" x2=".8" y2="1"><stop stop-color="#84cfb5"/><stop offset=".65" stop-color="#206058"/><stop offset="1" stop-color="#142d2a"/></linearGradient>
+ <linearGradient id="c" x2=".7" y2="1"><stop stop-color="#e6c690"/><stop offset="1" stop-color="#8f6039"/></linearGradient>
+ <g id="stone" stroke="#dcffe7" stroke-width=".9" stroke-opacity=".5" stroke-linejoin="round">
+ <path fill="url(#a)" d="M0 0 40 77 28 242 -21 264 -59 233 -50 62Z"/>
+ <path fill="url(#b)" d="M0 0 40 77 28 242 -21 264 -10 88Z"/>
+ <path fill="#f3ffdb" fill-opacity=".4" d="M0 0 -50 62 -10 88Z"/>
+ <path fill="#a2ecbb" fill-opacity=".35" d="M0 0 40 77 -10 88Z"/>
+ <path fill="none" d="M-50 67 -10 93 40 82M-36 71 -47 232 M-32 75 -44 214 M-5 88 -16 234 M32 79 21 216"/>
+ <path fill="#123" opacity=".16" d="M-58 227 -10 88 34 150 28 242 -21 264Z"/>
+ </g>
+</defs>
+<g fill="none" stroke="#ccab73" stroke-width="1" opacity=".58">
+<circle cx="318" cy="188" r="152"/><circle cx="318" cy="188" r="164" stroke-dasharray="1 9"/>
+<path d="M72 188H558M318 9V370M126 76L508 300M126 300L508 76" opacity=".5"/>
+</g>
+<use href="#stone" transform="translate(174 123) rotate(-35) scale(.8)"/>
+<use href="#stone" transform="translate(456 90) rotate(29) scale(.94)"/>
+<use href="#stone" transform="translate(319 33) rotate(4) scale(1.09)"/>
+<use href="#stone" transform="translate(213 124) rotate(-13) scale(.78)"/>
+<use href="#stone" transform="translate(503 190) rotate(54) scale(.67)"/>
+<use href="#stone" transform="translate(357 148) rotate(14) scale(.72)"/>
+<use href="#stone" transform="translate(166 228) rotate(-49) scale(.55)"/>
+<path fill="url(#c)" d="M223 300 263 283 299 310 338 291 362 316 406 282 445 306 389 336 270 334Z"/>
+<path fill="#467e6b" d="M216 307 267 311 308 336 344 317 441 308 396 345 266 345Z"/>
+</svg>

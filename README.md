@@ -1,15 +1,38 @@
-# Minerales Streamlit App — PostgreSQL en LXC Proxmox + Mindat API
+# IS Minerals · Streamlit y PostgreSQL
 
-App base para una colección/catálogo virtual de minerales con:
+Galería pública e inventario privado de minerales, fósiles y colgantes. La aplicación sigue en Python. Requiere Python 3.12 y las dependencias de este repositorio.
 
-- Streamlit multipágina.
-- PostgreSQL alojado en un LXC de Proxmox.
-- SQLAlchemy 2.
-- Driver moderno `psycopg`.
-- Subida de fotos por pieza.
-- Tabla índice de colección con ID, vendido/no vendido, características especiales, minerales secundarios y link de compra.
-- Filtros por vendido, ubicación, mineral y chakra.
-- Importación/enriquecimiento desde Mindat API.
+## Vista previa en Windows
+
+Desde PowerShell, en la carpeta del proyecto, crea el entorno si todavía no existe y arranca la vista de ejemplo.
+
+~~~powershell
+py -3.12 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+.venv\Scripts\python.exe -m scripts.preview
+~~~
+
+Abre [la vista previa](http://127.0.0.1:8519). Las piezas y fotos de ejemplo se guardan en la carpeta privada local de pruebas `data/preview`. El acceso de administración usa la clave habitual configurada en el entorno. La opción de tema está en el menú superior de Streamlit.
+
+## Actualizar una colección existente
+
+Haz una copia de PostgreSQL y del directorio de fotos antes de migrar. Revisa [la guía de actualización en LXC](docs/production_deploy.md). El proceso conserva las piezas existentes como publicadas y mantiene las rutas y el orden de las fotos. Evita ejecutar altas desde un equipo que se conecte al PostgreSQL real sin acceso a su directorio de imágenes.
+
+~~~bash
+python -m pip install -r requirements.txt
+python -m alembic upgrade head
+python -m scripts.inventory
+python -m streamlit run app.py
+~~~
+
+## Uso diario
+
+- **Alta/edición** permite escribir un nuevo material en el selector y pulsar Intro. El nombre visible es opcional. Para duplicar una pieza, elige una plantilla y los grupos de campos que se deben repetir.
+- **Fotos** admite JPEG, JPG, JFIF, WebP, PNG, HEIC, HEIF y AVIF. El valor inicial es de 30 MB y 64 megapíxeles por imagen. Las copias WebP se orientan automáticamente y se guardan sin metadatos. Los originales nuevos se conservan en `UPLOAD_DIR/.originals`. Las fotos antiguas siguen disponibles en su resolución anterior. La cámara y el portapapeles requieren localhost o HTTPS y permiso del navegador.
+- El formulario recuerda los valores en la sesión. Guarda un borrador antes de cerrar, cambiar de plantilla o cambiar de dispositivo. Los borradores y la papelera se gestionan desde **Inventario**. Los originales y datos de adquisición son privados. El enlace de anuncio y la procedencia geográfica son públicos.
+- **Importar lote** acepta la plantilla CSV UTF-8 o XLSX de hasta 500 filas. Separa los nombres de las fotos de cada pieza con una barra vertical. Sube las imágenes junto al archivo. La importación crea borradores por defecto. Un fallo de guardado revierte el lote completo.
+- **Colección** incluye búsqueda en directo, tabla y galería. El PDF mantiene las etiquetas de 30 × 15 mm. Configura `PUBLIC_URL` con el dominio definitivo antes de imprimir QR. El Excel completo se descarga con sesión de administración.
+- **Pruebas** con `python -m pytest -q`. El ensayo `python -m scripts.bench_gallery` usa 10.000 piezas sintéticas en memoria.
 
 ## 1. Preparar PostgreSQL en el LXC
 
@@ -42,7 +65,7 @@ DATABASE_URL=postgresql+psycopg://minerales_user:TU_PASSWORD@IP_DEL_LXC:5432/min
 MINDAT_API_KEY=
 ```
 
-## 3. Arrancar la app
+## 3. Preparar una instalación nueva
 
 ```bash
 python -m venv .venv
@@ -104,6 +127,10 @@ views/
   3_Alta_edicion.py
   4_Admin_datos.py
   5_Importar_API.py
+  6_Wiki_minerales.py
+  7_Mapa.py
+  8_Localizaciones.py
+  9_Inventario.py
 scripts/
   setup_postgres_lxc.sh
   init_db.py

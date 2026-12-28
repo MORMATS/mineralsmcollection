@@ -39,6 +39,7 @@ def get_engine():
     connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
     engine_kwargs = {
         "echo": False,
+        "hide_parameters": True,
         "future": True,
         "pool_pre_ping": True,
         "connect_args": connect_args,

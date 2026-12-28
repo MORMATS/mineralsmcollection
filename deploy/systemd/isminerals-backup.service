@@ -5,5 +5,8 @@ Description=IS Minerals PostgreSQL and uploads backup
 Type=oneshot
 User=isminerals
 Group=isminerals
+WorkingDirectory=/opt/isminerals/app
 EnvironmentFile=/etc/isminerals/isminerals.env
 ExecStart=/bin/bash /opt/isminerals/app/scripts/backup_lxc.sh
+
+ExecStartPost=/opt/isminerals/app/.venv/bin/python -m scripts.inventory --purge-expired

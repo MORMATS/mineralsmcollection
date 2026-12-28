@@ -15,7 +15,7 @@ def cached_commons_image(name: str) -> dict[str, str] | None:
 
 def render_value(label: str, value: str) -> None:
     if label == "Fuente" and value.startswith("http"):
-        st.link_button("Abrir ficha en Mindat", value, use_container_width=True)
+        st.link_button("Abrir ficha en Mindat", value, width="stretch")
         return
 
     if len(value) > 180:
@@ -42,7 +42,7 @@ def render_generic_photo(mineral_name: str) -> None:
         </article>
         """
     )
-    st.link_button("Ver imagen y licencia", image["page_url"], use_container_width=True)
+    st.link_button("Ver imagen y licencia", image["page_url"], width="stretch")
 
 
 def render_wiki_rows(rows: list[tuple[str, str]]) -> None:
@@ -58,7 +58,10 @@ def render_mineral_wiki(mineral: MineralSpecies) -> None:
     left, right = st.columns([1.6, 1])
 
     with left:
-        render_section_heading(mineral.name, "Referencia mineral enriquecida con datos externos cuando están disponibles.")
+        render_section_heading(
+            mineral.name,
+            "Referencia mineral enriquecida con datos externos cuando están disponibles.",
+        )
         description = mineral_description(mineral)
         if description:
             render_html(

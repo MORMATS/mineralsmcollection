@@ -3,20 +3,22 @@ import logging
 
 import streamlit as st
 
+from sqlalchemy import select
+from src.models import CollectionItem
+from src.localities import locality_coordinate_guess
+from src.crud import visible_items
 from src.auth import admin_unlocked
+from src.viewer import display_photos
 from src.crud import get_item_by_code, normalize_item_code
-from src.db import UPLOAD_DIR, get_session
+from src.db import get_session
+from src.image_utils import public_photo
 from src.item_types import item_type_label
 from src.item_images import ordered_images
 from src.mindat_api import MindatConfigError, update_mindat_locality
 from src.navigation import switch_to_admin_edit
 from src.ui import (
     render_detail_grid,
-    render_metric_cards,
     render_page_header,
-    render_section_heading,
-    render_stable_photo,
-    shared_image_frame_ratio,
     status_label,
 )
 from src.wiki import load_mindat_raw, mineral_elements, mineral_formula
@@ -24,11 +26,6 @@ from src.wiki_view import render_generic_photo, render_mineral_wiki
 
 
 logger = logging.getLogger(__name__)
-
-
-def move_photo(key: str, count: int, delta: int) -> None:
-    current = int(st.session_state.get(key, 0))
-    st.session_state[key] = (current + delta) % count
 
 
 def clean_display(value) -> str:
@@ -86,11 +83,13 @@ def render_item_details(item) -> bool:
             ("Tipo", item_type_label(item.item_type)),
             ("Características especiales", item.special_features),
             ("Minerales secundarios", item.secondary_minerals),
-            ("Notas", item.notes),
+            ("Peso", f"{item.weight_g:g} g" if item.weight_g is not None else ""),
+            ("Dimensiones (mm)", item.dimensions),
+            ("Colección", item.album),
         ]
     )
     if index_rows:
-        sections.append(("Datos de índice", index_rows))
+        sections.append(("Características", index_rows))
 
     raw = load_mindat_raw(item.mineral)
     mineral_rows = visible_rows(
@@ -103,6 +102,19 @@ def render_item_details(item) -> bool:
     if mineral_rows:
         sections.append(("Mineral Mindat", mineral_rows))
 
+    if admin_unlocked():
+        private = visible_rows(
+            [
+                ("Notas internas", item.notes),
+                ("Ubicación privada", item.storage),
+                ("Compra (€)", item.purchase_price),
+                ("Venta (€)", item.sale_price),
+                ("Proveedor", item.acquisition_source),
+                ("Fecha de adquisición", item.acquisition_date),
+            ]
+        )
+        if private:
+            sections.append(("Inventario privado", private))
     if not sections:
         st.info("Esta pieza todavía no tiene datos descriptivos adicionales.")
         return False
@@ -110,6 +122,13 @@ def render_item_details(item) -> bool:
     for title, rows in sections:
         render_visible_section(title, rows)
 
+    if point := locality_coordinate_guess(item.locality):
+        with st.expander("Mapa de procedencia · " + point.note):
+            st.map(
+                [{"lat": point.latitude, "lon": point.longitude}],
+                zoom=7 if "exacta" in point.note else 4,
+                height=260,
+            )
     if item.locality and item.locality.api_raw_json:
         try:
             raw_locality = json.loads(item.locality.api_raw_json)
@@ -127,61 +146,21 @@ def existing_item_images(item):
     return [
         image
         for image in ordered_images(item)
-        if (UPLOAD_DIR.parent / image.file_path).exists()
+        if (path := public_photo(image.file_path)) and path.is_file()
     ]
 
 
 def render_item_photos(item) -> None:
     images = existing_item_images(item)
-    image_paths = [UPLOAD_DIR.parent / image.file_path for image in images]
-    photo_frame_ratio = shared_image_frame_ratio(image_paths)
 
     if not images:
         st.info("Esta pieza no tiene fotos locales disponibles.")
         st.caption("Foto genérica del mineral")
-        render_generic_photo(item.mineral.name)
+        if st.button("Buscar una imagen en Wikimedia Commons"):
+            render_generic_photo(item.mineral.name)
         return
 
-    state_key = f"photo_index_{item.item_code}"
-    try:
-        current = int(st.session_state.get(state_key, 0))
-    except (TypeError, ValueError):
-        current = 0
-    current = max(0, min(current, len(images) - 1))
-    st.session_state[state_key] = current
-
-    image = images[current]
-    render_stable_photo(
-        UPLOAD_DIR.parent / image.file_path,
-        photo_frame_ratio,
-        caption=image.caption,
-    )
-
-    if len(images) == 1:
-        st.caption("Foto 1 de 1")
-        return
-
-    previous_col, count_col, next_col = st.columns([1, 2, 1])
-    previous_col.button(
-        "Anterior",
-        key=f"{state_key}_previous",
-        help="Foto anterior",
-        on_click=move_photo,
-        args=(state_key, len(images), -1),
-        use_container_width=True,
-    )
-    count_col.markdown(
-        f'<div style="text-align:center; color: var(--mineral-muted); padding-top: .55rem;">Foto {current + 1} de {len(images)}</div>',
-        unsafe_allow_html=True,
-    )
-    next_col.button(
-        "Siguiente",
-        key=f"{state_key}_next",
-        help="Foto siguiente",
-        on_click=move_photo,
-        args=(state_key, len(images), 1),
-        use_container_width=True,
-    )
+    display_photos(images, item.id)
 
 
 def item_location_label(item) -> str:
@@ -192,17 +171,22 @@ def item_location_label(item) -> str:
 
 
 query_code = st.query_params.get("pieza")
-default_code = normalize_item_code(query_code) if query_code else st.session_state.get("selected_item_code", "")
-
-render_page_header(
-    "Ficha de pieza",
-    "Consulta",
-    "Busca una pieza por ID para ver sus fotografías, datos de origen y ficha mineral asociada.",
-    meta=["Galería", "Datos de pieza", "Wiki mineral"],
+default_code = (
+    normalize_item_code(query_code)
+    if query_code
+    else st.session_state.get("selected_item_code", "")
 )
 
-with st.container(border=True):
-    with st.form("item_lookup"):
+if not default_code:
+    render_page_header(
+        "Ficha de pieza",
+        "Buscar pieza",
+        "Introduce el número o el código que figura en la etiqueta.",
+    )
+with st.expander(
+    "Buscar otra pieza" if default_code else "Buscar por ID", expanded=not default_code
+):
+    with st.form("item_lookup", border=False):
         search_col, button_col = st.columns([3, 1])
         typed_code = search_col.text_input(
             "ID de pieza",
@@ -212,17 +196,20 @@ with st.container(border=True):
         lookup_submitted = button_col.form_submit_button(
             "Buscar",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
 if lookup_submitted:
     if typed_code.strip():
+        st.query_params["pieza"] = normalize_item_code(typed_code)
         st.session_state["selected_item_code"] = normalize_item_code(typed_code)
         st.rerun()
     else:
         st.warning("Escribe un ID de pieza para realizar la búsqueda.")
 
-item_code = normalize_item_code(query_code or st.session_state.get("selected_item_code", typed_code))
+item_code = normalize_item_code(
+    query_code or st.session_state.get("selected_item_code", typed_code)
+)
 
 db = get_session()
 try:
@@ -232,28 +219,25 @@ try:
             st.warning("No existe una pieza con ese ID.")
             st.stop()
 
-        images = existing_item_images(item)
-        render_section_heading(
+        render_page_header(
+            f"{item.item_code}   /   {item_type_label(item.item_type)}   /   {status_label(bool(item.sold))}",
             item.display_name or item.mineral.name,
-            item_location_label(item),
-            aside=item.item_code,
-        )
-        render_metric_cards(
-            [
-                ("Mineral", item.mineral.name, "Principal"),
-                ("Tipo", item_type_label(item.item_type), "Clasificación"),
-                ("Estado", status_label(bool(item.sold)), "Disponibilidad"),
-                ("Fotos", len(images), "Locales disponibles"),
-            ]
+            f"{item.mineral.name} · {item_location_label(item)}",
         )
 
         action_cols = st.columns([1.3, 1.1, 1.7, 1.9])
-        if item.purchase_link:
-            action_cols[0].link_button("Comprar / ver anuncio", item.purchase_link, use_container_width=True)
-        if admin_unlocked() and action_cols[1].button("Editar pieza", use_container_width=True):
+        if item.purchase_link and item.purchase_link.startswith(
+            ("http://", "https://")
+        ):
+            action_cols[0].link_button(
+                "Comprar / ver anuncio", item.purchase_link, width="stretch"
+            )
+        if admin_unlocked() and action_cols[1].button("Editar pieza", width="stretch"):
             switch_to_admin_edit(item.item_code)
         if admin_unlocked():
-            can_update_locality = bool(item.locality and item.locality.mindat_locality_id)
+            can_update_locality = bool(
+                item.locality and item.locality.mindat_locality_id
+            )
             if action_cols[2].button(
                 "Actualizar localización",
                 disabled=not can_update_locality,
@@ -262,7 +246,7 @@ try:
                     if can_update_locality
                     else "Asigna primero el ID de localidad Mindat desde Editar pieza."
                 ),
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     with st.spinner("Consultando la localidad en Mindat..."):
@@ -273,23 +257,47 @@ try:
                 except LookupError as exc:
                     st.warning(str(exc))
                 except Exception:
-                    logger.exception("Error updating Mindat locality for item %s", item.item_code)
-                    st.error("No se pudo actualizar la localidad. Revisa los logs del servicio.")
+                    logger.exception(
+                        "Error updating Mindat locality for item %s", item.item_code
+                    )
+                    st.error(
+                        "No se pudo actualizar la localidad. Revisa los logs del servicio."
+                    )
 
-        pieza_tab, wiki_tab = st.tabs(["Pieza", "Wiki mineral"])
+        pieza_tab, wiki_tab = st.tabs(["Pieza", "Wiki mineral"], on_change="rerun")
 
         with pieza_tab:
-            left, right = st.columns([1.05, 1.55])
+            left, right = st.columns([1.35, 1])
             with left:
                 render_item_photos(item)
 
             with right:
                 render_item_details(item)
 
+            others = db.scalars(
+                select(CollectionItem)
+                .where(
+                    visible_items(),
+                    CollectionItem.id != item.id,
+                    CollectionItem.mineral_id == item.mineral_id,
+                )
+                .order_by(CollectionItem.created_at.desc())
+                .limit(4)
+            ).all()
+            if others:
+                st.markdown("#### Del mismo material")
+                for col, other in zip(st.columns(len(others)), others):
+                    if col.button(
+                        f"{other.item_code} · {other.display_name or other.mineral.name}",
+                        width="stretch",
+                    ):
+                        st.query_params["pieza"] = other.item_code
+                        st.rerun()
         with wiki_tab:
+            if wiki_tab.open:
+                render_mineral_wiki(item.mineral)
             chakra_names = ", ".join(c.name for c in item.mineral.chakras)
             zodiac_names = ", ".join(z.name for z in item.mineral.zodiac_signs)
-            render_mineral_wiki(item.mineral)
             render_optional_section(
                 "Asociaciones personales",
                 [

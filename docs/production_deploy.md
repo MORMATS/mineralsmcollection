@@ -5,6 +5,24 @@ Objetivo: publicar `isminerals.neodataglobal.com` con dos LXC Proxmox:
 - `isminerals-db`: PostgreSQL.
 - `isminerals-app`: Streamlit, backups y Cloudflare Tunnel.
 
+## Actualizar un catálogo existente
+
+1. Programa una ventana sin altas y detén la aplicación. Conserva la versión anterior del código y del entorno virtual. Verifica que el directorio indicado en `UPLOAD_DIR` contiene las fotos. En una instalación de dos LXC las fotos se encuentran en el servidor de la app, fuera de PostgreSQL.
+2. Carga la configuración de producción y ejecuta la copia con el script actualizado antes de aplicar Alembic. Comprueba el contenido del archivo de fotos y que el volcado se puede restaurar en una base aislada. Conserva la pareja de archivos de la misma fecha y mantenla fuera del ciclo normal de rotación.
+3. Ajusta `IMAGE_MAX_UPLOAD_MB=30`, `IMAGE_MAX_PIXELS=64000000` y `PUBLIC_URL` en el fichero de entorno. Usa el dominio del catálogo para los QR. La configuración de un entorno antiguo puede mantener un límite de 10 MB. Reserva espacio para los originales.
+4. Instala las dependencias con Python 3.12 y ejecuta la migración desde la raíz de la aplicación con el mismo entorno del servicio.
+
+~~~bash
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m alembic current
+.venv/bin/python -m alembic upgrade head
+.venv/bin/python -m scripts.inventory
+~~~
+
+5. La revisión de destino es `20261228_0009`. Revisa los archivos ausentes que mencione el diagnóstico antes de reabrir el acceso. El script de inventario sin argumentos solo comprueba la correspondencia con los archivos del disco.
+6. Instala de nuevo la unidad de respaldo de esta versión, ejecuta `systemctl daemon-reload` y reinicia la aplicación. La unidad ejecuta la purga de piezas con más de 30 días en la papelera después de una copia correcta. Las piezas retiradas se pueden restaurar manualmente hasta la purga. Sin esta unidad permanecen en la papelera.
+7. Comprueba el catálogo, las fotos, la impresión y el acceso de administración. Para revertir, detén la app, recupera el código y entorno anteriores, restaura el volcado y el directorio de imágenes de la misma copia antes de reabrir. Evita ejecutar la versión antigua contra la base nueva, ya que no conoce los borradores ni la papelera.
+
 ## 1. Rotar secretos antes de publicar
 
 Si alguna credencial estuvo en archivos versionados, rota:

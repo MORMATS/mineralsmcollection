@@ -126,6 +126,10 @@ def test_collection_excel_flow_exports_selected_filtered_items(monkeypatch):
     try:
         app = AppTest.from_file(COLLECTION_PAGE_PATH, default_timeout=20).run()
         assert not app.exception
+        assert not any(button.label == "Exportar Excel" for button in app.button)
+        monkeypatch.setenv("ADMIN_PASSWORD_HASH", "test-password")
+        app.session_state["admin_unlocked"] = True
+        app.run()
         next(button for button in app.button if button.label == "Exportar Excel").click().run()
 
         assert not app.exception

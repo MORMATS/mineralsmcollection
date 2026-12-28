@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import time
+from threading import Lock
 import hmac
 import secrets
 
@@ -32,11 +34,15 @@ def verify_admin_password(password: str, stored_hash: str | None = None) -> bool
         return False
 
     if not stored_hash.startswith(f"{HASH_PREFIX}:"):
-        return hmac.compare_digest(password, stored_hash)
+        return hmac.compare_digest(password.encode(), stored_hash.encode())
 
     try:
         prefix, iterations_text, salt, expected_digest = stored_hash.split(":", 3)
         iterations = int(iterations_text)
+        if not 0 < iterations <= 5_000_000 or len(expected_digest) != 64:
+            return False
+        bytes.fromhex(salt)
+        bytes.fromhex(expected_digest)
     except ValueError:
         return False
 
@@ -61,36 +67,60 @@ def admin_password_configured() -> bool:
 
 
 def admin_unlocked() -> bool:
-    return bool(st.session_state.get("admin_unlocked")) and admin_password_configured()
+    if not st.session_state.get("admin_unlocked") or not admin_password_configured():
+        return False
+    last = st.session_state.get("admin_last_action", time.monotonic())
+    if time.monotonic() - last > 3600:
+        lock_admin()
+        return False
+    st.session_state["admin_last_action"] = time.monotonic()
+    return True
 
 
 def lock_admin() -> None:
-    st.session_state["admin_unlocked"] = False
+    st.session_state.clear()
 
 
 def render_admin_sidebar() -> None:
     login_requested = st.query_params.get("admin") == "1"
 
-    if not admin_unlocked() and not login_requested:
+    with st.container(horizontal=True, vertical_alignment="center", key="account"):
         st.markdown(
-            '<a class="admin-corner" href="?admin=1" target="_self">Admin</a>',
+            '<div class="signature"><span>◇</span> &nbsp;IS Minerals</div>',
             unsafe_allow_html=True,
+            width="stretch",
         )
-        return
+        if admin_unlocked():
+            if st.button("Bloquear", key="admin_lock", icon=":material/lock:"):
+                lock_admin()
+                st.rerun()
+        elif login_requested:
+            _render_unlock_form("direct")
+        else:
+            with st.popover("Administración", icon=":material/lock:"):
+                if admin_password_configured():
+                    _render_unlock_form("popover")
+                else:
+                    st.caption("Configura ADMIN_PASSWORD_HASH para activar el acceso.")
 
-    with st.sidebar:
-        with st.expander("Admin", expanded=login_requested and not admin_unlocked()):
-            if admin_unlocked():
-                st.caption("Acceso activo")
-                if st.button("Bloquear", key="admin_lock"):
-                    lock_admin()
-                    st.rerun()
-                return
 
-            if admin_password_configured():
-                _render_unlock_form("sidebar")
-            else:
-                st.caption("ADMIN_PASSWORD_HASH no está configurado.")
+@st.cache_resource
+def _attempts():
+    return Lock(), {}
+
+
+def _throttled(client, failed=False, reset=False):
+    lock, clients = _attempts()
+    now = time.monotonic()
+    with lock:
+        recent = [t for t in clients.get(client, []) if now - t < 300]
+        if failed:
+            recent.append(now)
+        if reset or not recent:
+            clients.pop(client, None)
+        else:
+            clients[client] = recent
+        return len(recent) >= 6
 
 
 def require_admin_access() -> None:
@@ -113,14 +143,23 @@ def require_admin_access() -> None:
 
 def _render_unlock_form(key_prefix: str) -> None:
     with st.form(f"{key_prefix}_admin_unlock"):
-        password = st.text_input("Contraseña", type="password", key=f"{key_prefix}_admin_password")
+        password = st.text_input(
+            "Contraseña", type="password", key=f"{key_prefix}_admin_password"
+        )
         submitted = st.form_submit_button("Desbloquear")
 
     if not submitted:
         return
 
+    client = getattr(st.context, "ip_address", None) or "local"
+    if _throttled(client):
+        st.error("Demasiados intentos. Espera cinco minutos.")
+        return
     if verify_admin_password(password):
+        _throttled(client, reset=True)
+        st.query_params.pop("admin", None)
         st.session_state["admin_unlocked"] = True
         st.rerun()
 
+    _throttled(client, failed=True)
     st.error("Contraseña incorrecta.")

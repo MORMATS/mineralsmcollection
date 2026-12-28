@@ -1,14 +1,25 @@
 from __future__ import annotations
 
 from pathlib import Path
+from src.image_utils import public_photo
 
 import streamlit as st
-import streamlit.components.v1 as components
 
 from src.auth import admin_unlocked
 from src.collection_export import build_collection_workbook
-from src.crud import list_collection_items, option_lists
-from src.db import UPLOAD_DIR, get_session
+from src.crud import (
+    collection_query,
+    collection_counts,
+    load_gallery,
+    option_lists,
+    visible_items,
+)
+from src.models import CollectionItem, MineralSpecies
+from src.settings import get_setting
+from sqlalchemy import select
+from sqlalchemy.orm import selectinload, joinedload
+from urllib.parse import quote
+from src.db import get_session
 from src.item_types import (
     ITEM_TYPE_FILTER_ALL,
     item_type_filter_label,
@@ -22,7 +33,12 @@ from src.labels import (
     labels_preview_html,
     mineral_label_from_item,
 )
-from src.navigation import clear_collection_filters, collection_filters, switch_to_admin_edit, switch_to_item
+from src.navigation import (
+    clear_collection_filters,
+    collection_filters,
+    switch_to_admin_edit,
+    switch_to_item,
+)
 from src.ui import (
     render_collection_card,
     render_metric_cards,
@@ -32,13 +48,14 @@ from src.ui import (
 
 
 GALLERY_PAGE_SIZE_OPTIONS = [12, 24, 48, "Todos"]
-DEFAULT_GALLERY_PAGE_SIZE = "Todos"
 LABEL_SELECTION_KEY = "collection_label_selection"
 LABEL_PANEL_KEY = "collection_labels_open"
 EXCEL_SELECTION_KEY = "collection_excel_selection"
 EXCEL_PANEL_KEY = "collection_excel_open"
 FILTER_WIDGET_KEYS = (
     "collection_search",
+    "collection_album",
+    "collection_favorites",
     "collection_type",
     "collection_status",
     "collection_mineral",
@@ -52,8 +69,8 @@ FILTER_WIDGET_KEYS = (
 
 def cover_image_path(item) -> Path | None:
     for image in ordered_images(item):
-        path = UPLOAD_DIR.parent / image.file_path
-        if path.exists():
+        path = public_photo(image.file_path)
+        if path and path.is_file():
             return path
     return None
 
@@ -67,16 +84,6 @@ def reset_collection_view() -> None:
         st.session_state.pop(key, None)
     clear_collection_filters()
     st.query_params.clear()
-
-
-def sort_collection_items(items: list, sort_mode: str) -> list:
-    if sort_mode == "Nombre A–Z":
-        return sorted(items, key=lambda item: (item_label(item).casefold(), item.item_code))
-    if sort_mode == "ID ascendente":
-        return sorted(items, key=lambda item: item.item_code)
-    if sort_mode == "Disponibles primero":
-        return sorted(items, key=lambda item: (bool(item.sold), item_label(item).casefold()))
-    return items
 
 
 def parse_locality_ids(value: object) -> list[int]:
@@ -98,7 +105,9 @@ def render_gallery(items) -> None:
 
     for row_start in range(0, len(item_covers), 4):
         cols = st.columns(4)
-        for offset, (item, cover_path) in enumerate(item_covers[row_start : row_start + 4]):
+        for offset, (item, cover_path) in enumerate(
+            item_covers[row_start : row_start + 4]
+        ):
             with cols[offset]:
                 render_collection_card(
                     item_code=item.item_code,
@@ -112,38 +121,29 @@ def render_gallery(items) -> None:
                 if st.button(
                     "Ver ficha",
                     key=f"open_item_{item.id}",
-                    use_container_width=True,
+                    width="stretch",
                     type="primary",
                 ):
                     switch_to_item(item.item_code)
 
 
-def paginated_items(items: list) -> tuple[list, int, int, int | str]:
-    if len(items) <= min(option for option in GALLERY_PAGE_SIZE_OPTIONS if isinstance(option, int)):
-        return items, 1, 1, len(items)
-
-    control_col, page_col = st.columns([1, 1])
-    page_size = control_col.selectbox(
+def paginated_items(db, query, total):
+    if total <= 12:
+        return load_gallery(db, query)
+    control, page, info = st.columns([1, 1, 2])
+    options = GALLERY_PAGE_SIZE_OPTIONS
+    size = control.selectbox(
         "Piezas por página",
-        GALLERY_PAGE_SIZE_OPTIONS,
-        index=GALLERY_PAGE_SIZE_OPTIONS.index(DEFAULT_GALLERY_PAGE_SIZE),
+        options,
+        index=3 if total <= 24 else 1,
         key="collection_page_size",
     )
-    if page_size == "Todos":
-        return items, 1, 1, page_size
-
-    total_pages = max((len(items) + int(page_size) - 1) // int(page_size), 1)
-    current_default = min(int(st.session_state.get("collection_page_number", 1)), total_pages)
-    st.session_state["collection_page_number"] = current_default
-    page = page_col.number_input(
-        "Página",
-        min_value=1,
-        max_value=total_pages,
-        step=1,
-        key="collection_page_number",
-    )
-    start = (int(page) - 1) * int(page_size)
-    return items[start : start + int(page_size)], int(page), total_pages, page_size
+    if size == "Todos":
+        return load_gallery(db, query)
+    pages = (total + size - 1) // size
+    current = page.number_input("Página", 1, pages, key="collection_page_number")
+    info.caption(f"Página {current} de {pages} · {total} resultados")
+    return load_gallery(db, query.limit(size).offset((current - 1) * size))
 
 
 def render_labels_panel(items: list) -> None:
@@ -164,7 +164,7 @@ def render_labels_panel(items: list) -> None:
                 "Elige las piezas. Cada etiqueta mide exactamente 30 × 15 mm en el PDF.",
                 aside="Vista previa ×2",
             )
-        if close_col.button("Cerrar", key="close_collection_labels", use_container_width=True):
+        if close_col.button("Cerrar", key="close_collection_labels", width="stretch"):
             st.session_state[LABEL_PANEL_KEY] = False
             st.rerun()
 
@@ -172,14 +172,14 @@ def render_labels_panel(items: list) -> None:
         if action_col.button(
             "Seleccionar todos",
             key="select_all_collection_labels",
-            use_container_width=True,
+            width="stretch",
         ):
             st.session_state[LABEL_SELECTION_KEY] = valid_codes
             st.rerun()
         if clear_col.button(
             "Limpiar selección",
             key="clear_collection_labels",
-            use_container_width=True,
+            width="stretch",
         ):
             st.session_state[LABEL_SELECTION_KEY] = []
             st.rerun()
@@ -203,19 +203,35 @@ def render_labels_panel(items: list) -> None:
             f"Vista previa de {len(selected_labels)} etiqueta(s). "
             "El PDF las distribuye en hojas A4, listas para imprimir al 100 % de escala."
         )
-        components.html(
+        st.iframe(
             labels_preview_html(selected_labels),
             height=500,
-            scrolling=False,
         )
-        pdf_data = generate_labels_pdf(selected_labels)
+        qr = st.checkbox("Incluir código QR en las etiquetas")
+        urls = None
+        if qr:
+            base = st.text_input(
+                "Dirección pública",
+                get_setting("PUBLIC_URL", "https://isminerals.neodataglobal.com"),
+            )
+            if not base.startswith(("http://", "https://")):
+                st.warning("Indica una dirección web completa.")
+                return
+            urls = [
+                base.rstrip("/") + "/ficha?pieza=" + quote(code, safe="")
+                for code in selected_codes
+            ]
+            st.caption(
+                "El PDF reserva 12 mm a la derecha para el QR. La vista previa muestra el texto."
+            )
+        pdf_data = generate_labels_pdf(selected_labels, urls)
         st.download_button(
             "Descargar PDF de etiquetas",
             data=pdf_data,
             file_name="etiquetas-minerales.pdf",
             mime="application/pdf",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
 
@@ -237,7 +253,7 @@ def render_excel_panel(items: list) -> None:
                 "Selecciona las piezas que quieres incluir. La lista respeta los filtros actuales.",
                 aside="Excel · .xlsx",
             )
-        if close_col.button("Cerrar", key="close_collection_excel", use_container_width=True):
+        if close_col.button("Cerrar", key="close_collection_excel", width="stretch"):
             st.session_state[EXCEL_PANEL_KEY] = False
             st.rerun()
 
@@ -245,14 +261,14 @@ def render_excel_panel(items: list) -> None:
         if action_col.button(
             "Seleccionar todas",
             key="select_all_collection_excel",
-            use_container_width=True,
+            width="stretch",
         ):
             st.session_state[EXCEL_SELECTION_KEY] = valid_codes
             st.rerun()
         if clear_col.button(
             "Limpiar selección",
             key="clear_collection_excel",
-            use_container_width=True,
+            width="stretch",
         ):
             st.session_state[EXCEL_SELECTION_KEY] = []
             st.rerun()
@@ -283,14 +299,14 @@ def render_excel_panel(items: list) -> None:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             icon=":material/download:",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
 
 render_page_header(
     "Galería",
     "Colección completa",
-    "Explora las piezas por mineral, procedencia, estado o afinidad. La foto manda; los datos acompañan.",
+    "Busca por código, nombre, mineral o características.",
     meta=["Piezas únicas", "Ficha detallada", "Filtros rápidos"],
 )
 db = get_session()
@@ -304,18 +320,19 @@ try:
     requested_item_type = active_map_filters.get("tipo", "")
     default_item_type_filter = ITEM_TYPE_FILTER_ALL
     if requested_item_type:
-        default_item_type_filter = item_type_filter_label(normalize_item_type(requested_item_type))
+        default_item_type_filter = item_type_filter_label(
+            normalize_item_type(requested_item_type)
+        )
 
-    render_section_heading(
-        "Filtros",
-        "Busca por ID, nombre, mineral o características y afina por tipo, estado o procedencia.",
-    )
-    with st.container(border=True):
+    with st.container(border=False):
         search_col, type_col, sold_col = st.columns([2, 1, 1])
         text = search_col.text_input(
             "Buscar texto o ID",
             placeholder="Ej.: 1, MIN-0001 o cuarzo",
             key="collection_search",
+            live="300ms",
+            type="search",
+            max_chars=200,
         )
         type_filter = type_col.selectbox(
             "Tipo",
@@ -327,51 +344,80 @@ try:
             "Estado",
             ["Todos", "Disponible", "Vendido"],
             key="collection_status",
+            index=["Todos", "Disponible", "Vendido"].index(active_map_filters["estado"])
+            if active_map_filters.get("estado") in ("Disponible", "Vendido")
+            else 0,
         )
 
-        mineral_col, country_col, chakra_col, sort_col = st.columns(4)
-        mineral = mineral_col.selectbox("Mineral", opts["minerals"], key="collection_mineral")
-        default_country_index = (
-            opts["countries"].index(requested_country)
-            if requested_country in opts["countries"]
-            else 0
-        )
-        country = country_col.selectbox(
-            "Ubicación / país",
-            opts["countries"],
-            index=default_country_index,
-            key="collection_country",
-        )
-        chakra = chakra_col.selectbox("Chakra", opts["chakras"], key="collection_chakra")
-        sort_mode = sort_col.selectbox(
-            "Ordenar",
-            ["Más recientes", "Nombre A–Z", "ID ascendente", "Disponibles primero"],
-            key="collection_sort",
-        )
+        with st.expander(
+            "Más filtros y ordenación",
+            expanded=bool(requested_country or map_locality_ids),
+        ):
+            mineral_col, country_col, chakra_col, sort_col = st.columns(4)
+            mineral = mineral_col.selectbox(
+                "Mineral",
+                opts["minerals"],
+                key="collection_mineral",
+                index=opts["minerals"].index(active_map_filters["mineral"])
+                if active_map_filters.get("mineral") in opts["minerals"]
+                else 0,
+            )
+            default_country_index = (
+                opts["countries"].index(requested_country)
+                if requested_country in opts["countries"]
+                else 0
+            )
+            country = country_col.selectbox(
+                "Ubicación / país",
+                opts["countries"],
+                index=default_country_index,
+                key="collection_country",
+            )
+            chakra = chakra_col.selectbox(
+                "Chakra", opts["chakras"], key="collection_chakra"
+            )
+            sort_mode = sort_col.selectbox(
+                "Ordenar",
+                ["Más recientes", "Nombre A–Z", "ID ascendente", "Disponibles primero"],
+                key="collection_sort",
+            )
 
-        active_filter_count = sum(
-            (
-                bool(text.strip()),
-                type_filter != ITEM_TYPE_FILTER_ALL,
-                sold_filter != "Todos",
-                mineral != "Todos",
-                country != "Todos",
-                chakra != "Todos",
-                bool(map_locality_ids),
+            albums = db.scalars(
+                select(CollectionItem.album)
+                .where(visible_items(), CollectionItem.album.is_not(None))
+                .distinct()
+                .order_by(CollectionItem.album)
+            ).all()
+            album = (
+                st.selectbox("Colección", ["Todas", *albums], key="collection_album")
+                if albums
+                else "Todas"
+            )
+            favorites = admin_unlocked() and st.checkbox(
+                "Solo favoritas", key="collection_favorites"
+            )
+        active_filter_count = (
+            int(album != "Todas")
+            + int(favorites)
+            + sum(
+                (
+                    bool(text.strip()),
+                    type_filter != ITEM_TYPE_FILTER_ALL,
+                    sold_filter != "Todos",
+                    mineral != "Todos",
+                    country != "Todos",
+                    chakra != "Todos",
+                    bool(map_locality_ids),
+                )
             )
         )
-        reset_col, filter_summary_col = st.columns([1, 3])
-        reset_col.button(
-            "Limpiar filtros",
-            icon=":material/filter_alt_off:",
-            key="collection_reset_filters",
-            disabled=active_filter_count == 0 and sort_mode == "Más recientes",
-            on_click=reset_collection_view,
-            use_container_width=True,
-        )
-        filter_summary_col.caption(
-            "Vista sin filtros" if active_filter_count == 0 else f"{active_filter_count} filtro(s) activo(s)"
-        )
+        if active_filter_count:
+            st.button(
+                f"Limpiar filtros ({active_filter_count})",
+                icon=":material/filter_alt_off:",
+                key="collection_reset_filters",
+                on_click=reset_collection_view,
+            )
 
     sold = None
     if sold_filter == "Disponible":
@@ -383,12 +429,9 @@ try:
     if map_locality_ids or requested_country:
         zone_name = map_zone_label or "zona seleccionada"
         st.info(f"Filtro de mapa activo: {zone_name}.")
-        if st.button("Quitar filtro del mapa", use_container_width=False):
-            clear_collection_filters()
-            st.query_params.clear()
-            st.rerun()
+        st.button("Quitar filtro del mapa", on_click=reset_collection_view)
 
-    items = list_collection_items(
+    query = collection_query(
         db,
         text=text,
         sold=sold,
@@ -397,79 +440,89 @@ try:
         country=country,
         chakra=chakra,
         locality_ids=map_locality_ids,
+        order=sort_mode,
+        album=None if album == "Todas" else album,
+        favorites=favorites,
     )
-    items = sort_collection_items(items, sort_mode)
-
-    available_count = sum(1 for item in items if not item.sold)
-    sold_count = len(items) - available_count
-    mineral_count = sum(1 for item in items if normalize_item_type(item.item_type) == "mineral")
-    pendant_count = sum(1 for item in items if normalize_item_type(item.item_type) == "pendant")
-    fossil_count = sum(1 for item in items if normalize_item_type(item.item_type) == "fossil")
-    render_metric_cards(
-        [
-            ("Resultados", len(items), "Piezas encontradas"),
-            ("Minerales", mineral_count, item_type_label("mineral", plural=True)),
-            ("Colgantes", pendant_count, item_type_label("pendant", plural=True)),
-            ("Fósiles", fossil_count, item_type_label("fossil", plural=True)),
-            ("Estado", f"{available_count}/{sold_count}", "Disponibles / vendidas"),
-        ]
+    total, sold_count, mineral_count, pendant_count, fossil_count = collection_counts(
+        db, query
     )
-
-    if items:
-        labels_col, excel_col, _ = st.columns([1.5, 1.5, 2])
-        if labels_col.button(
-            "Imprimir etiquetas",
-            icon=":material/label:",
-            use_container_width=True,
-            help="Seleccionar minerales y preparar etiquetas para imprimir.",
-        ):
-            st.session_state[LABEL_PANEL_KEY] = True
-        if excel_col.button(
-            "Exportar Excel",
-            icon=":material/table_view:",
-            use_container_width=True,
-            help="Seleccionar piezas y descargar sus datos en un archivo Excel.",
-        ):
-            st.session_state[EXCEL_PANEL_KEY] = True
-        if st.session_state.get(LABEL_PANEL_KEY, False):
-            render_labels_panel(items)
-        if st.session_state.get(EXCEL_PANEL_KEY, False):
-            render_excel_panel(items)
-
-        visible_items, current_page, total_pages, page_size = paginated_items(items)
-        if total_pages > 1:
-            st.caption(f"Mostrando {len(visible_items)} de {len(items)} piezas · página {current_page}/{total_pages}.")
-
-        render_section_heading(
-            "Piezas",
-            "Abre cualquier ficha para ver fotografías, origen, notas y datos de referencia.",
-            aside=f"{len(items)} resultado(s)",
+    available_count = total - sold_count
+    with st.expander(
+        f"{total} resultados · {available_count} disponibles · {sold_count} vendidas"
+    ):
+        render_metric_cards(
+            [
+                ("Resultados", total, "Piezas encontradas"),
+                ("Minerales", mineral_count, item_type_label("mineral", plural=True)),
+                ("Colgantes", pendant_count, item_type_label("pendant", plural=True)),
+                ("Fósiles", fossil_count, item_type_label("fossil", plural=True)),
+                ("Estado", f"{available_count}/{sold_count}", "Disponibles / vendidas"),
+            ]
         )
-        render_gallery(visible_items)
-    else:
+
+    if not total:
         st.info("No hay piezas que coincidan con los filtros actuales.")
-        st.button(
-            "Restablecer búsqueda",
-            icon=":material/refresh:",
-            on_click=reset_collection_view,
-            use_container_width=False,
+        st.button("Restablecer búsqueda", on_click=reset_collection_view)
+        st.stop()
+    view_col, labels_col, excel_col = st.columns([2, 1, 1])
+    view = view_col.radio(
+        "Vista", ["Galería", "Tabla"], horizontal=True, label_visibility="collapsed"
+    )
+    if labels_col.button(
+        "Imprimir etiquetas", icon=":material/label:", width="stretch"
+    ):
+        st.session_state[LABEL_PANEL_KEY] = True
+    if admin_unlocked() and excel_col.button(
+        "Exportar Excel", icon=":material/table_view:", width="stretch"
+    ):
+        st.session_state[EXCEL_PANEL_KEY] = True
+    if st.session_state.get(LABEL_PANEL_KEY):
+        render_labels_panel(load_gallery(db, query))
+    if admin_unlocked() and st.session_state.get(EXCEL_PANEL_KEY):
+        render_excel_panel(
+            db.scalars(
+                query.options(
+                    joinedload(CollectionItem.locality),
+                    selectinload(CollectionItem.images),
+                    joinedload(CollectionItem.mineral).selectinload(
+                        MineralSpecies.chakras
+                    ),
+                    joinedload(CollectionItem.mineral).selectinload(
+                        MineralSpecies.zodiac_signs
+                    ),
+                )
+            ).all()
         )
 
-    if admin_unlocked() and items:
-        st.divider()
-        render_section_heading(
-            "Edición rápida",
-            "Abre una pieza filtrada directamente en el formulario de administración.",
+    visible = paginated_items(db, query, total)
+    render_section_heading("Piezas", aside=f"{total} resultado(s)")
+    if view == "Galería":
+        render_gallery(visible)
+    else:
+        selection = st.dataframe(
+            [
+                {
+                    "Código": i.item_code,
+                    "Pieza": item_label(i),
+                    "Material": i.mineral.name,
+                    "Tipo": item_type_label(i.item_type),
+                    "País": i.locality.country if i.locality else "",
+                    "Estado": "Vendido" if i.sold else "Disponible",
+                    "Peso (g)": i.weight_g,
+                }
+                for i in visible
+            ],
+            width="stretch",
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
         )
-        edit_code = st.selectbox(
-            "Pieza",
-            [item.item_code for item in items],
-            format_func=lambda code: next(
-                f"{item.item_code} - {item_label(item)}"
-                for item in items
-                if item.item_code == code
-            ),
-        )
+        if selection.selection.rows:
+            switch_to_item(visible[selection.selection.rows[0]].item_code)
+    if admin_unlocked() and visible:
+        lookup = {i.item_code: f"{i.item_code} · {item_label(i)}" for i in visible}
+        edit_code = st.selectbox("Edición rápida", list(lookup), format_func=lookup.get)
         if st.button("Editar pieza seleccionada"):
             switch_to_admin_edit(edit_code)
 finally:

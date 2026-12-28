@@ -101,12 +101,16 @@ def set_collection_filters(
     locality_ids: Iterable[int] | str | None = None,
     zone: str | None = None,
     item_type: str | None = None,
+    status: str | None = None,
+    mineral: str | None = None,
 ) -> None:
     filters = {
         "pais": country or "",
         "localidades": _locality_ids_text(locality_ids),
         "zona": zone or "",
         "tipo": item_type or "",
+        "estado": status or "",
+        "mineral": mineral or "",
     }
     st.session_state[COLLECTION_FILTERS_KEY] = {
         key: value for key, value in filters.items() if value
@@ -115,7 +119,7 @@ def set_collection_filters(
 
 def collection_filters() -> dict[str, str]:
     filters = dict(st.session_state.get(COLLECTION_FILTERS_KEY, {}))
-    for key in ("pais", "localidades", "zona", "tipo"):
+    for key in ("pais", "localidades", "zona", "tipo", "estado", "mineral"):
         query_value = _query_value(key)
         if query_value:
             filters[key] = query_value
@@ -132,6 +136,8 @@ def switch_to_collection(
     locality_ids: Iterable[int] | str | None = None,
     zone: str | None = None,
     item_type: str | None = None,
+    status: str | None = None,
+    mineral: str | None = None,
 ) -> None:
     if country or locality_ids or zone or item_type:
         set_collection_filters(
@@ -139,13 +145,15 @@ def switch_to_collection(
             locality_ids=locality_ids,
             zone=zone,
             item_type=item_type,
+            status=status,
+            mineral=mineral,
         )
     st.switch_page(collection_page())
 
 
 def switch_to_item(item_code: str) -> None:
     st.session_state["selected_item_code"] = item_code
-    st.switch_page(item_page())
+    st.switch_page(item_page(), query_params={"pieza": item_code})
 
 
 def switch_to_admin_edit(item_code: str | None = None) -> None:

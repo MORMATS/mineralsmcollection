@@ -3,6 +3,8 @@ from __future__ import annotations
 from datetime import UTC, date, datetime
 from sqlalchemy import (
     Boolean,
+    true,
+    false,
     Column,
     Date,
     DateTime,
@@ -71,7 +73,9 @@ class MineralSpecies(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     mindat_id: Mapped[int | None] = mapped_column(Integer, unique=True)
     rruff_id: Mapped[str | None] = mapped_column(String(80))
-    name: Mapped[str] = mapped_column(String(160), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(
+        String(160), unique=True, nullable=False, index=True
+    )
     formula: Mapped[str | None] = mapped_column(String(255))
     elements: Mapped[str | None] = mapped_column(String(255), deferred=True)
     category: Mapped[str | None] = mapped_column(String(160))
@@ -104,7 +108,9 @@ class Locality(Base):
     mine: Mapped[str | None] = mapped_column(String(255))
     region: Mapped[str | None] = mapped_column(String(255))
     country: Mapped[str | None] = mapped_column(String(120), index=True)
-    normalized_key: Mapped[str | None] = mapped_column(String(900), unique=True, index=True, deferred=True)
+    normalized_key: Mapped[str | None] = mapped_column(
+        String(900), unique=True, index=True, deferred=True
+    )
     latitude: Mapped[float | None] = mapped_column(Float)
     longitude: Mapped[float | None] = mapped_column(Float)
     notes: Mapped[str | None] = mapped_column(Text)
@@ -129,8 +135,24 @@ class CollectionItem(Base):
         index=True,
     )
     display_name: Mapped[str | None] = mapped_column(String(180))
-    mineral_id: Mapped[int] = mapped_column(ForeignKey("mineral_species.id"), nullable=False)
+    mineral_id: Mapped[int] = mapped_column(
+        ForeignKey("mineral_species.id"), nullable=False
+    )
     locality_id: Mapped[int | None] = mapped_column(ForeignKey("localities.id"))
+    published: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False
+    )
+    featured: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    favorite: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
+    album: Mapped[str | None] = mapped_column(String(120))
+    weight_g: Mapped[float | None] = mapped_column(Float)
+    dimensions: Mapped[str | None] = mapped_column(String(120))
+    storage: Mapped[str | None] = mapped_column(String(160))
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
     acquisition_date: Mapped[date | None] = mapped_column(Date)
     acquisition_source: Mapped[str | None] = mapped_column(String(255))
     purchase_price: Mapped[float | None] = mapped_column(Float)
@@ -146,7 +168,9 @@ class CollectionItem(Base):
     mineral: Mapped[MineralSpecies] = relationship(back_populates="items")
     locality: Mapped[Locality | None] = relationship(back_populates="items")
     images: Mapped[list["ItemImage"]] = relationship(
-        back_populates="item", cascade="all, delete-orphan", order_by="ItemImage.sort_order, ItemImage.id"
+        back_populates="item",
+        cascade="all, delete-orphan",
+        order_by="ItemImage.sort_order, ItemImage.id",
     )
 
 
@@ -154,10 +178,28 @@ class ItemImage(Base):
     __tablename__ = "item_images"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    item_id: Mapped[int] = mapped_column(ForeignKey("collection_items.id"), nullable=False)
+    item_id: Mapped[int] = mapped_column(
+        ForeignKey("collection_items.id"), nullable=False
+    )
     file_path: Mapped[str] = mapped_column(String(500), nullable=False)
+    original_path: Mapped[str | None] = mapped_column(String(500))
+    digest: Mapped[str | None] = mapped_column(String(64), index=True)
     caption: Mapped[str | None] = mapped_column(String(255))
     is_cover: Mapped[bool] = mapped_column(Boolean, default=False)
     sort_order: Mapped[int | None] = mapped_column(Integer)
 
     item: Mapped[CollectionItem] = relationship(back_populates="images")
+
+
+class CodeCounter(Base):
+    __tablename__ = "code_counters"
+    prefix: Mapped[str] = mapped_column(String(20), primary_key=True)
+    value: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ItemEvent(Base):
+    __tablename__ = "item_events"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    code: Mapped[str] = mapped_column(String(80), index=True)
+    action: Mapped[str] = mapped_column(String(255))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)

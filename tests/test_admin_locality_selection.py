@@ -108,9 +108,9 @@ def test_add_form_can_select_an_existing_or_create_a_new_locality(monkeypatch, t
         assert widget_with_label(app.selectbox, "Localidad").value == NEW_LOCALITY_OPTION
         assert widget_with_label(app.text_input, "Nombre visible").value == ""
         assert widget_with_label(app.text_area, "Minerales secundarios").value == ""
-        assert widget_with_label(app.number_input, "Precio compra").value == 0.0
+        assert widget_with_label(app.number_input, "Precio compra").value is None
         assert any(
-            "formulario ya esta listo" in message.value
+            "formulario ya está listo" in message.value
             for message in app.success
         )
 
@@ -158,11 +158,11 @@ def test_add_form_can_copy_all_information_from_a_previous_item(monkeypatch, tmp
         assert widget_with_label(app.text_input, "Nombre visible").value == "Cuarzo plantilla"
         assert widget_with_label(app.text_area, "Minerales secundarios").value == "Calcita"
         assert (
-            widget_with_label(app.text_area, "Caracteristicas especiales").value
+            widget_with_label(app.text_area, "Características especiales").value
             == "Cristales brillantes"
         )
         assert (
-            widget_with_label(app.text_input, "Proveedor / origen adquisicion").value
+            widget_with_label(app.text_input, "Proveedor / origen adquisición").value
             == "Proveedor habitual"
         )
         assert widget_with_label(app.number_input, "Precio compra").value == 25.0

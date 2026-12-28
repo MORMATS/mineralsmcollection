@@ -47,7 +47,7 @@ try:
             ("Mapeables", mapped_localities, "Exactas o aproximadas"),
         ]
     )
-    if st.button("Normalizar localizaciones duplicadas", use_container_width=True):
+    if st.button("Normalizar localizaciones duplicadas", width="stretch"):
         result = normalize_existing_localities(db)
         db.commit()
         st.success(
@@ -64,7 +64,7 @@ try:
         "Actualizar todas las localizaciones desde Mindat",
         disabled=not mindat_localities,
         help="Completa país, región, localidad, mina/yacimiento y coordenadas cuando Mindat los proporciona.",
-        use_container_width=True,
+        width="stretch",
     ):
         progress = st.progress(0, text="Preparando actualización de Mindat...")
         updated_count = 0
@@ -116,7 +116,7 @@ try:
                     "Piezas": item_count,
                 }
             )
-        st.dataframe(table_rows, hide_index=True, use_container_width=True)
+        st.dataframe(table_rows, hide_index=True, width="stretch")
     else:
         st.info("Todavía no hay localizaciones guardadas.")
 
@@ -150,7 +150,7 @@ try:
                 for item in item_location_rows
             ],
             hide_index=True,
-            use_container_width=True,
+            width="stretch",
         )
 
     render_section_heading(

@@ -54,7 +54,7 @@ try:
     localities = (
         db.execute(
             select(Locality)
-            .options(selectinload(Locality.items).joinedload(CollectionItem.mineral))
+            .options(selectinload(Locality.items.and_(CollectionItem.deleted_at.is_(None))).joinedload(CollectionItem.mineral))
             .order_by(Locality.country, Locality.region, Locality.mine, Locality.name, Locality.id)
         )
         .unique()
@@ -65,7 +65,7 @@ try:
         db.execute(
             select(CollectionItem)
             .options(joinedload(CollectionItem.mineral))
-            .where(CollectionItem.locality_id.is_(None))
+            .where(CollectionItem.locality_id.is_(None),CollectionItem.deleted_at.is_(None))
             .order_by(CollectionItem.item_code)
         )
         .unique()
@@ -138,13 +138,13 @@ try:
                         for item in selected.items
                     ],
                     hide_index=True,
-                    use_container_width=True,
+                    width="stretch",
                 )
 
             if selected.mindat_locality_id and st.button(
                 "Actualizar esta localización desde Mindat",
                 icon=":material/cloud_sync:",
-                use_container_width=True,
+                width="stretch",
             ):
                 try:
                     _, update_message = update_mindat_locality(db, selected)
@@ -197,7 +197,7 @@ try:
                 "Guardar cambios" if form_locality else "Crear localización",
                 icon=":material/save:",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             )
 
         if submitted:
@@ -298,7 +298,7 @@ try:
                     for locality in visible_localities
                 ],
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
         else:
             st.success("No hay localizaciones con problemas de mapeo.")
@@ -319,7 +319,7 @@ try:
                     for item in orphan_items
                 ],
                 hide_index=True,
-                use_container_width=True,
+                width="stretch",
             )
             orphan_code = st.selectbox(
                 "Pieza para completar",
@@ -328,7 +328,7 @@ try:
                     f"{item.item_code} · {item_name(item)}" for item in orphan_items if item.item_code == code
                 ),
             )
-            if st.button("Editar pieza y asignar localización", use_container_width=True):
+            if st.button("Editar pieza y asignar localización", width="stretch"):
                 switch_to_admin_edit(orphan_code)
         else:
             st.success("Todas las piezas tienen una localización asignada.")

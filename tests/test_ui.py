@@ -29,7 +29,7 @@ def test_status_helpers_return_public_labels_and_classes():
     assert status_class(True) == "is-sold"
 
 
-def test_global_styles_include_market4watch_theme_tokens(monkeypatch):
+def test_global_styles_include_museum_theme_and_mobile_layout(monkeypatch):
     captured = {}
 
     def capture_markup(markup: str) -> None:
@@ -40,14 +40,9 @@ def test_global_styles_include_market4watch_theme_tokens(monkeypatch):
     ui_module.render_global_styles()
 
     markup = captured["markup"]
-    assert "--m4w-primary: #f6f0e6;" in markup
-    assert "--m4w-surface: #fffaf2;" in markup
-    assert "--m4w-accent: #153a5b;" in markup
-    assert "--m4w-border: #c4a882;" in markup
-    assert "--mineral-forest: var(--m4w-accent);" in markup
-    assert "border-left: 4px solid var(--m4w-accent)" in markup
-    assert "--app-pine: #173c35;" in markup
-    assert "--app-copper: #c8783e;" in markup
+    assert "--pine: #173c35;" in markup
+    assert ".exhibit" in markup
+    assert "@media(max-width:800px)" in markup
     assert "@media (prefers-reduced-motion: reduce)" in markup
 
 

@@ -1,58 +1,29 @@
 import streamlit as st
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import joinedload
-
+from sqlalchemy import select, func
+from sqlalchemy.exc import SQLAlchemyError, IntegrityError
 from src.auth import require_admin_access
-from src.db import get_session, UPLOAD_DIR
-from src.crud import delete_collection_item, generate_next_item_code
+from src.db import get_session
+from src.crud import reserve_code, record
+from src.photo_editor import photo_tray, apply_photos
+from src.models import utc_now
+from src.navigation import switch_to_item
+from src.image_utils import delete_uploaded_images
+from datetime import date
+import logging
+from uuid import uuid4
+from urllib.parse import urlparse
 from src.item_types import ITEM_TYPE_LABELS, item_type_label, normalize_item_type
-from src.item_images import move_image, normalize_image_order, ordered_images
 from src.localities import get_or_create_locality, has_locality_data, locality_label
 from src.mindat_api import MindatConfigError, get_mindat_locality_data
-from src.models import MineralSpecies, CollectionItem, ItemImage, Locality
-from src.image_utils import ImageUploadError, save_uploaded_images
-from src.ui import (
-    render_page_header,
-    render_section_heading,
-    render_stable_photo,
-    shared_image_frame_ratio,
-)
+from src.models import MineralSpecies, CollectionItem, Locality
+from src.image_utils import ImageUploadError
+from src.ui import render_page_header
 
 
 NEW_LOCALITY_OPTION = "__new_locality__"
 NO_LOCALITY_OPTION = "__no_locality__"
 LOCALITY_OPTION_PREFIX = "locality:"
 EMPTY_ITEM_TEMPLATE_OPTION = "__empty_item_template__"
-NEW_ITEM_TEMPLATE_KEY = "new_item_template_choice"
-RESET_NEW_ITEM_FORM_KEY = "reset_new_item_form"
-NEW_ITEM_SAVED_MESSAGE_KEY = "new_item_saved_message"
-
-NEW_ITEM_WIDGET_PREFIXES = (
-    "item_code_new_",
-    "display_name_new_",
-    "item_type_new_",
-    "mineral_new_",
-    "secondary_new_",
-    "features_new_",
-    "sold_new_",
-    "sold_at_new_",
-    "purchase_link_new_",
-    "mindat_locality_id_new_",
-    "country_new_",
-    "region_new_",
-    "mine_new_",
-    "locality_new_",
-    "latitude_new_",
-    "longitude_new_",
-    "source_new_",
-    "purchase_price_new_",
-    "sale_price_new_",
-    "notes_new_",
-    "photos_new_",
-    "locality_choice_new_",
-    "pending_locality_choice_new_",
-)
 
 
 def clean_text(value: str | None) -> str | None:
@@ -62,18 +33,9 @@ def clean_text(value: str | None) -> str | None:
     return value or None
 
 
-def clear_new_item_form_state() -> None:
-    keys_to_remove = [
-        key
-        for key in st.session_state
-        if key == NEW_ITEM_TEMPLATE_KEY
-        or any(str(key).startswith(prefix) for prefix in NEW_ITEM_WIDGET_PREFIXES)
-    ]
-    for key in keys_to_remove:
-        st.session_state.pop(key, None)
-
-
-def parse_coordinate(value: str, label: str, minimum: float, maximum: float) -> float | None:
+def parse_coordinate(
+    value: str, label: str, minimum: float, maximum: float
+) -> float | None:
     clean_value = clean_text(value)
     if clean_value is None:
         return None
@@ -83,7 +45,7 @@ def parse_coordinate(value: str, label: str, minimum: float, maximum: float) -> 
     except ValueError as exc:
         raise ValueError(f"{label} debe ser un número válido.") from exc
 
-    if coordinate < minimum or coordinate > maximum:
+    if not minimum <= coordinate <= maximum:
         raise ValueError(f"{label} debe estar entre {minimum:g} y {maximum:g}.")
     return coordinate
 
@@ -156,7 +118,9 @@ def enrich_locality_from_mindat(
     except MindatConfigError:
         return locality_name, mine, region, country, latitude, longitude
     except Exception:
-        st.warning("No se pudo consultar Mindat para esa localidad. Se guardaran los datos manuales.")
+        st.warning(
+            "No se pudo consultar Mindat para esa localidad. Se guardaran los datos manuales."
+        )
         return locality_name, mine, region, country, latitude, longitude
 
     if not data:
@@ -188,7 +152,9 @@ def apply_locality(
         item.locality = existing_locality
         return
 
-    if not has_locality_data(locality_name, mine, region, country, latitude, longitude, mindat_locality_id):
+    if not has_locality_data(
+        locality_name, mine, region, country, latitude, longitude, mindat_locality_id
+    ):
         item.locality = None
         return
 
@@ -204,626 +170,482 @@ def apply_locality(
     )
 
 
-def apply_item_values(
-    db,
-    item: CollectionItem,
-    mineral: MineralSpecies,
-    item_type: str,
-    display_name: str,
-    secondary_minerals: str,
-    special_features: str,
-    sold: bool,
-    sold_at,
-    purchase_link: str,
-    existing_locality: Locality | None,
-    mindat_locality_id: int | None,
-    locality_name: str,
-    mine: str,
-    region: str,
-    country: str,
-    latitude: float | None,
-    longitude: float | None,
-    acquisition_source: str,
-    purchase_price: float,
-    sale_price: float,
-    notes: str,
-) -> None:
-    item.item_type = normalize_item_type(item_type)
-    item.display_name = clean_text(display_name)
-    item.mineral = mineral
-    item.acquisition_source = clean_text(acquisition_source)
-    item.purchase_price = purchase_price or None
-    item.sale_price = sale_price or None
-    item.sold = sold
-    item.sold_at = sold_at if sold else None
-    item.purchase_link = clean_text(purchase_link)
-    item.special_features = clean_text(special_features)
-    item.secondary_minerals = clean_text(secondary_minerals)
-    item.notes = clean_text(notes)
-    apply_locality(
-        db,
-        item,
-        existing_locality,
-        mindat_locality_id,
-        locality_name,
-        mine,
-        region,
-        country,
-        latitude,
-        longitude,
-    )
+def clear_editor():
+    state.pop("draft_values", None)
+    state.pop("editor_token", None)
+    state.pop("draft_source", None)
+    state.pop("tray_" + key, None)
 
 
-def item_label(item: CollectionItem) -> str:
-    return f"{item.item_code} - {item.display_name or item.mineral.name}"
-
-
-def item_template_label(option: str, item_by_code: dict[str, CollectionItem]) -> str:
-    if option == EMPTY_ITEM_TEMPLATE_OPTION:
-        return "Empezar con el formulario vacio"
-
-    item = item_by_code.get(option)
-    if item is None:
-        return option
-
-    parts = [item_label(item)]
-    if item.locality is not None:
-        parts.append(locality_label(item.locality))
-    return " · ".join(parts)
-
-
-def render_delete_item_panel(db, item: CollectionItem) -> None:
-    with st.expander("Borrar pieza / anuncio"):
-        st.warning("Esta acción borra la pieza de la base de datos y elimina sus fotos guardadas.")
-        confirm = st.checkbox(
-            f"Confirmo que quiero borrar {item.item_code}",
-            key=f"delete_confirm_{item.id}",
-        )
-        if st.button(
-            "Borrar pieza y fotos",
-            disabled=not confirm,
-            key=f"delete_item_{item.id}",
-        ):
-            item_code = item.item_code
-            try:
-                deleted_count, delete_errors = delete_collection_item(db, item)
-            except SQLAlchemyError:
-                db.rollback()
-                st.error("No se pudo borrar la pieza.")
-                st.stop()
-
-            st.session_state.pop("editing_item_code", None)
-            if st.session_state.get("selected_item_code") == item_code:
-                st.session_state.pop("selected_item_code", None)
-            st.session_state["item_deleted_message"] = (
-                f"Pieza {item_code} borrada. Fotos eliminadas: {deleted_count}."
-            )
-            if delete_errors:
-                st.session_state["item_delete_warnings"] = delete_errors
-            st.rerun()
-
-
-def render_photo_order_editor(db, item: CollectionItem) -> None:
-    images = ordered_images(item)
-    if not images:
-        return
-
-    if any(
-        getattr(image, "sort_order", None) != index or image.is_cover != (index == 1)
-        for index, image in enumerate(images, 1)
-    ):
-        normalize_image_order(item)
-        db.commit()
-        images = ordered_images(item)
-
-    render_section_heading(
-        "Orden de fotos",
-        "Ajusta la portada y la secuencia visual de la ficha.",
-    )
-    image_paths = [UPLOAD_DIR.parent / image.file_path for image in images]
-    photo_frame_ratio = shared_image_frame_ratio(image_paths)
-
-    for row_start in range(0, len(images), 4):
-        cols = st.columns(4)
-        for offset, image in enumerate(images[row_start : row_start + 4]):
-            index = row_start + offset
-            with cols[offset]:
-                image_path = UPLOAD_DIR.parent / image.file_path
-                if image_path.exists():
-                    render_stable_photo(image_path, photo_frame_ratio)
-                else:
-                    st.warning("Archivo no encontrado.")
-                st.caption(f"Foto {index + 1}{' - portada' if index == 0 else ''}")
-                up_col, down_col = st.columns(2)
-                if up_col.button("Subir", key=f"photo_up_{image.id}", disabled=index == 0):
-                    move_image(item, image.id, -1)
-                    db.commit()
-                    st.rerun()
-                if down_col.button(
-                    "Bajar",
-                    key=f"photo_down_{image.id}",
-                    disabled=index == len(images) - 1,
-                ):
-                    move_image(item, image.id, 1)
-                    db.commit()
-                    st.rerun()
+def remember():
+    state["draft_values"] = {k: v for k, v in state.items() if k.startswith(prefix)}
+    state["draft_source"] = (editing, code)
 
 
 require_admin_access()
-
-if st.session_state.pop(RESET_NEW_ITEM_FORM_KEY, False):
-    clear_new_item_form_state()
-
+state = st.session_state
 render_page_header(
-    "Administración",
-    "Alta / edición",
-    "Crea piezas nuevas o carga una pieza existente para modificar sus datos.",
-    meta=["Piezas", "Fotos", "Inventario"],
+    "Inventario",
+    "Alta y edición",
+    "Añade una pieza, reutiliza otra o completa un borrador.",
 )
-
-if deleted_message := st.session_state.pop("item_deleted_message", None):
-    st.success(deleted_message)
-if delete_warnings := st.session_state.pop("item_delete_warnings", None):
-    st.warning("La pieza se borro, pero algunas fotos no se pudieron eliminar:\n" + "\n".join(delete_warnings))
-if updated_message := st.session_state.pop("item_updated_message", None):
-    st.success(updated_message)
-if saved_message := st.session_state.pop(NEW_ITEM_SAVED_MESSAGE_KEY, None):
-    st.success(saved_message)
+if msg := state.pop("editor_message", None):
+    st.success(msg)
+if warning := state.pop("file_warning", None):
+    st.warning(warning)
 
 db = get_session()
 try:
-    minerals = db.execute(select(MineralSpecies).order_by(MineralSpecies.name)).scalars().all()
-    mineral_names = [m.name for m in minerals]
-    mineral_by_name = {m.name: m for m in minerals}
+    requested = state.pop("editing_item_code", None)
+    last = state.get("draft_source", (False, None))
+    search = ""
+    if (db.scalar(select(func.count(CollectionItem.id))) or 0) > 250:
+        search = st.text_input(
+            "Filtrar piezas por nombre, mineral o código",
+            key="find_source",
+            placeholder="Se muestran las 250 más recientes",
+        )
+    choices_query = select(
+        CollectionItem.item_code,
+        CollectionItem.display_name,
+        MineralSpecies.name,
+        CollectionItem.published,
+    ).join(CollectionItem.mineral)
+    include = [requested, last[1], state.get("next_template")]
+    if search:
+        from sqlalchemy import or_
+        from src.crud import normalize_item_code
 
-    if not mineral_names:
-        st.warning("Primero crea o importa minerales, fósiles o materiales de referencia desde Admin datos o Importar API.")
-        st.stop()
-
-    localities = (
-        db.execute(
-            select(Locality).order_by(
-                Locality.country,
-                Locality.region,
-                Locality.mine,
-                Locality.name,
-                Locality.id,
+        pattern = f"%{search}%"
+        choices_query = choices_query.where(
+            or_(
+                CollectionItem.item_code.ilike(pattern),
+                CollectionItem.item_code == normalize_item_code(search),
+                CollectionItem.display_name.ilike(pattern),
+                MineralSpecies.name.ilike(pattern),
+                CollectionItem.item_code.in_(include),
             )
         )
-        .scalars()
-        .all()
-    )
-    locality_by_id = {
-        locality.id: locality
-        for locality in localities
-        if locality.id is not None
+    choices = db.execute(
+        choices_query.where(CollectionItem.deleted_at.is_(None))
+        .order_by(
+            CollectionItem.item_code.in_([c for c in include if c]).desc(),
+            CollectionItem.created_at.desc(),
+        )
+        .limit(250)
+    ).all()
+    labels = {
+        c: f"{c} · {title or name}" + ("" if pub else " · Borrador")
+        for c, title, name, pub in choices
     }
-
-    items = (
-        db.execute(
-            select(CollectionItem)
-            .options(
-                joinedload(CollectionItem.mineral),
-                joinedload(CollectionItem.locality),
-                joinedload(CollectionItem.images),
-            )
-            .order_by(CollectionItem.created_at.desc())
+    if requested or "next_template" in state:
+        state["editor_mode"] = "Editar existente" if requested else "Alta nueva"
+        state["editor_target" if requested else "editor_template"] = (
+            requested or state.pop("next_template")
         )
-        .unique()
-        .scalars()
-        .all()
+    editing = (
+        st.radio(
+            "Modo",
+            ["Alta nueva", "Editar existente"],
+            index=int(last[0]),
+            key="editor_mode",
+            horizontal=True,
+        )
+        == "Editar existente"
     )
-    item_by_code = {existing_item.item_code: existing_item for existing_item in items}
-
-    requested_edit_code = st.session_state.get("editing_item_code")
-    default_mode = "Editar existente" if requested_edit_code and items else "Alta nueva"
-    mode = st.radio(
-        "Modo",
-        ["Alta nueva", "Editar existente"],
-        index=1 if default_mode == "Editar existente" else 0,
-        horizontal=True,
+    if editing and not labels:
+        st.info("Aún no hay piezas.")
+        st.stop()
+    code = None
+    if labels:
+        options = list(labels) if editing else [EMPTY_ITEM_TEMPLATE_OPTION, *labels]
+        default = last[1] if last[0] == editing and last[1] in options else options[0]
+        code = st.selectbox(
+            "Pieza a editar"
+            if editing
+            else "Rellenar desde una pieza anterior (opcional)",
+            options,
+            index=options.index(default),
+            format_func=lambda k: labels.get(k, "Empezar desde cero"),
+            key="editor_target" if editing else "editor_template",
+        )
+    if last != (editing, code):
+        state.pop("draft_values", None)
+        state.pop("tray_" + state.pop("editor_token", ""), None)
+    source = (
+        db.scalar(select(CollectionItem).where(CollectionItem.item_code == code))
+        if code in labels
+        else None
     )
-    editing = mode == "Editar existente"
+    item = source if editing else None
+    key = state.setdefault("editor_token", uuid4().hex)
+    prefix = "piece_" + key + "_"
+    if "files_" + key not in state and "tray_" + key in state:
+        state["tray_" + key]["attached"] = set()
+    for field, value in state.get("draft_values", {}).items():
+        if field not in state:
+            state[field] = value
 
-    item = None
-    template_item = None
-    template_option = EMPTY_ITEM_TEMPLATE_OPTION
-    if editing:
-        if not items:
-            st.info("Todavía no hay piezas para editar.")
-            st.stop()
+    excluded = set()
+    if source and not editing:
+        groups = {
+            "Identificación": ["display_name", "item_type"],
+            "Procedencia": ["locality_id"],
+            "Características": [
+                "secondary_minerals",
+                "special_features",
+                "weight_g",
+                "dimensions",
+                "storage",
+                "album",
+            ],
+            "Compra": ["acquisition_source", "purchase_price", "acquisition_date"],
+            "Venta y enlace": ["sold", "sold_at", "sale_price", "purchase_link"],
+            "Notas": ["notes"],
+        }
+        fields = st.multiselect(
+            "Datos para reutilizar",
+            list(groups),
+            default=list(groups),
+            key="copy_" + key,
+        )
+        excluded = {a for group in groups if group not in fields for a in groups[group]}
+        if state.get("excluded_" + key, set()) != excluded:
+            for k in list(state):
+                if k.startswith(prefix):
+                    state.pop(k, None)
+            state["excluded_" + key] = excluded
 
-        item_codes = [existing_item.item_code for existing_item in items]
-        default_index = item_codes.index(requested_edit_code) if requested_edit_code in item_codes else 0
-        selected_code = st.selectbox(
-            "Pieza a editar",
-            item_codes,
-            index=default_index,
-            format_func=lambda code: item_label(next(existing for existing in items if existing.item_code == code)),
+    def val(attr, default=""):
+        value = getattr(source, attr, None) if attr not in excluded else None
+        return value if value is not None else default
+
+    with st.container(border=True):
+        st.markdown("#### Identificación")
+        types = list(ITEM_TYPE_LABELS)
+        minerals = db.scalars(
+            select(MineralSpecies.name).order_by(MineralSpecies.name)
+        ).all()
+        current = source.mineral.name if source else None
+        a, b = st.columns([1, 2])
+        kind = a.selectbox(
+            "Tipo de pieza",
+            types,
+            index=types.index(normalize_item_type(val("item_type"))),
+            format_func=item_type_label,
+            key=prefix + "type",
         )
-        item = next(existing for existing in items if existing.item_code == selected_code)
-        st.session_state["editing_item_code"] = item.item_code
-        st.caption(f"Fotos actuales: {len(item.images)}. Puedes anadir mas fotos al guardar.")
-        render_photo_order_editor(db, item)
-    elif items:
-        template_options = [EMPTY_ITEM_TEMPLATE_OPTION]
-        template_options.extend(existing_item.item_code for existing_item in items)
-        template_option = st.selectbox(
-            "Rellenar desde una pieza anterior (opcional)",
-            template_options,
-            format_func=lambda option: item_template_label(option, item_by_code),
-            key=NEW_ITEM_TEMPLATE_KEY,
-            help=(
-                "Copia los datos y la localidad de la pieza elegida. "
-                "Podras cambiar cualquier campo antes de guardar; las fotos no se copian."
-            ),
+        current = current or (
+            "Fósil" if kind == "fossil" and "Fósil" in minerals else None
         )
-        template_item = item_by_code.get(template_option)
-        if template_item is not None:
+        mineral = b.selectbox(
+            "Mineral / material principal",
+            minerals,
+            index=minerals.index(current)
+            if current
+            else (0 if len(minerals) == 1 else None),
+            accept_new_options=True,
+            placeholder="Buscar o escribir uno nuevo",
+            key=prefix + "mineral",
+        )
+        if mineral and mineral not in minerals:
             st.caption(
-                f"Usando {template_item.item_code} como plantilla. "
-                "Revisa los datos antes de guardar la nueva pieza."
+                "Se creará la referencia al guardar. Puedes completar la wiki desde Importar API."
+            )
+        name = st.text_input(
+            "Nombre visible",
+            val("display_name"),
+            placeholder=mineral or "Se usará el material principal",
+            max_chars=180,
+            key=prefix + "title",
+        )
+        st.caption(item.item_code if item else "El código MIN se asignará al guardar.")
+        if source and not editing:
+            st.caption(
+                "Plantilla sin fotografías. Revisa los datos comerciales antes de guardar."
             )
 
-    next_item_code = generate_next_item_code(db)
-    form_source = item if editing else template_item
-    form_suffix = (
-        item.item_code
-        if item
-        else f"new_{template_option}"
-    )
-    default_mineral = form_source.mineral.name if form_source else mineral_names[0]
-    default_mineral_index = mineral_names.index(default_mineral) if default_mineral in mineral_names else 0
-    item_type_values = list(ITEM_TYPE_LABELS.keys())
-    default_item_type = normalize_item_type(form_source.item_type if form_source else None)
-    default_item_type_index = item_type_values.index(default_item_type)
+    with st.container(border=True):
+        st.markdown("#### Fotografías")
+        st.caption(
+            "JPG, JPEG, JFIF, PNG, WebP, HEIC, HEIF y AVIF · Selecciona o arrastra una o varias fotos."
+        )
+        try:
+            plan = photo_tray(db, item, key)
+        except (ImageUploadError, OSError) as exc:
+            st.error(str(exc))
+            st.stop()
+    with st.expander("Procedencia"):
+        localities = db.scalars(
+            select(Locality).order_by(Locality.country, Locality.region, Locality.name)
+        ).all()
+        by_id = {loc.id: loc for loc in localities}
+        opts = [
+            NEW_LOCALITY_OPTION,
+            NO_LOCALITY_OPTION,
+            *(locality_option_value(i) for i in by_id),
+        ]
+        default = (
+            locality_option_value(source.locality_id)
+            if val("locality_id")
+            else (NO_LOCALITY_OPTION if source else NEW_LOCALITY_OPTION)
+        )
+        choice = st.selectbox(
+            "Localidad",
+            opts,
+            index=opts.index(default),
+            format_func=lambda o: locality_option_label(o, by_id),
+            key=prefix + "location",
+        )
+        existing = by_id.get(locality_id_from_option(choice))
+        country = region = mine = place = lat = lon = mindat = ""
+        if existing:
+            st.info("Se usará " + locality_label(existing))
+        if choice == NEW_LOCALITY_OPTION:
+            mindat = st.text_input(
+                "ID localidad Mindat",
+                key=prefix + "mindat",
+                help="Al guardar se completarán los campos vacíos.",
+            )
+            a, b = st.columns(2)
+            country = a.text_input("País", max_chars=120, key=prefix + "country")
+            region = b.text_input("Región", max_chars=255, key=prefix + "region")
+            mine = a.text_input("Mina / yacimiento", max_chars=255, key=prefix + "mine")
+            place = b.text_input(
+                "Nombre localidad", max_chars=255, key=prefix + "place"
+            )
+            lat = a.text_input("Latitud", key=prefix + "lat")
+            lon = b.text_input("Longitud", key=prefix + "lon")
 
-    locality_options = [NEW_LOCALITY_OPTION, NO_LOCALITY_OPTION]
-    locality_options.extend(locality_option_value(locality_id) for locality_id in locality_by_id)
-    if form_source and form_source.locality_id in locality_by_id:
-        default_locality_option = locality_option_value(form_source.locality_id)
-    elif form_source:
-        default_locality_option = NO_LOCALITY_OPTION
-    else:
-        default_locality_option = NEW_LOCALITY_OPTION
-
-    locality_choice_key = f"locality_choice_{form_suffix}"
-    pending_locality_choice_key = f"pending_{locality_choice_key}"
-    pending_locality_option = st.session_state.pop(pending_locality_choice_key, None)
-    if pending_locality_option in locality_options:
-        st.session_state[locality_choice_key] = pending_locality_option
-
-    render_section_heading(
-        "Localidad de la pieza",
-        "Elige una localidad guardada o añade una nueva para reutilizarla en otras piezas.",
-    )
-    # Outside the form so changing the option immediately shows or hides the new-locality fields.
-    locality_option = st.selectbox(
-        "Localidad",
-        locality_options,
-        index=locality_options.index(default_locality_option),
-        format_func=lambda option: locality_option_label(option, locality_by_id),
-        key=locality_choice_key,
-        help="Las localidades existentes se vinculan sin modificar sus datos.",
-    )
-    creating_locality = locality_option == NEW_LOCALITY_OPTION
-    selected_locality_id = locality_id_from_option(locality_option)
-    existing_locality = locality_by_id.get(selected_locality_id)
-
-    with st.form(f"item_form_{form_suffix}", clear_on_submit=False):
-        c1, c2 = st.columns(2)
-        with c1:
-            st.text_input(
-                "ID de pieza",
-                value=item.item_code if item else next_item_code,
-                disabled=True,
-                key=f"item_code_{form_suffix}",
-            )
-            display_name = st.text_input(
-                "Nombre visible",
-                value=form_source.display_name if form_source and form_source.display_name else "",
-                key=f"display_name_{form_suffix}",
-            )
-            selected_item_type = st.selectbox(
-                "Tipo de pieza",
-                item_type_values,
-                index=default_item_type_index,
-                format_func=item_type_label,
-                key=f"item_type_{form_suffix}",
-            )
-            mineral_name = st.selectbox(
-                "Mineral / material principal",
-                mineral_names,
-                index=default_mineral_index,
-                key=f"mineral_{form_suffix}",
-            )
-            secondary_minerals = st.text_area(
-                "Minerales secundarios",
-                value=(
-                    form_source.secondary_minerals
-                    if form_source and form_source.secondary_minerals
-                    else ""
-                ),
-                key=f"secondary_{form_suffix}",
-            )
-            special_features = st.text_area(
-                "Caracteristicas especiales",
-                value=(
-                    form_source.special_features
-                    if form_source and form_source.special_features
-                    else ""
-                ),
-                key=f"features_{form_suffix}",
-            )
-            sold = st.checkbox(
-                "Vendido",
-                value=bool(form_source.sold) if form_source else False,
-                key=f"sold_{form_suffix}",
-            )
-            sold_at = (
-                st.date_input(
-                    "Fecha venta",
-                    value=form_source.sold_at if form_source and form_source.sold_at else None,
-                    key=f"sold_at_{form_suffix}",
-                )
-                if sold
-                else None
-            )
-            purchase_link = st.text_input(
-                "Link de compra / anuncio",
-                value=form_source.purchase_link if form_source and form_source.purchase_link else "",
-                key=f"purchase_link_{form_suffix}",
-            )
-        with c2:
-            mindat_locality_id_text = ""
-            country = ""
-            region = ""
-            mine = ""
-            locality_name = ""
-            latitude_text = ""
-            longitude_text = ""
-
-            if creating_locality:
-                mindat_locality_id_text = st.text_input(
-                    "ID localidad Mindat",
-                    placeholder="Ej: 12345",
-                    key=f"mindat_locality_id_{form_suffix}",
-                )
-                country = st.text_input(
-                    "País",
-                    key=f"country_{form_suffix}",
-                )
-                region = st.text_input(
-                    "Región",
-                    key=f"region_{form_suffix}",
-                )
-                mine = st.text_input(
-                    "Mina / yacimiento",
-                    key=f"mine_{form_suffix}",
-                )
-                locality_name = st.text_input(
-                    "Nombre localidad",
-                    key=f"locality_{form_suffix}",
-                )
-                lat_col, lon_col = st.columns(2)
-                latitude_text = lat_col.text_input(
-                    "Latitud",
-                    placeholder="Ej: 40.4168",
-                    key=f"latitude_{form_suffix}",
-                )
-                longitude_text = lon_col.text_input(
-                    "Longitud",
-                    placeholder="Ej: -3.7038",
-                    key=f"longitude_{form_suffix}",
-                )
-            elif existing_locality is not None:
-                st.info(f"Se usará: {locality_label(existing_locality)}")
-            else:
-                st.info("La pieza se guardará sin localidad.")
-
-            acquisition_source = st.text_input(
-                "Proveedor / origen adquisicion",
-                value=(
-                    form_source.acquisition_source
-                    if form_source and form_source.acquisition_source
-                    else ""
-                ),
-                key=f"source_{form_suffix}",
-            )
-            purchase_price = st.number_input(
-                "Precio compra",
-                min_value=0.0,
-                step=1.0,
-                value=float(form_source.purchase_price or 0.0) if form_source else 0.0,
-                key=f"purchase_price_{form_suffix}",
-            )
-            sale_price = st.number_input(
-                "Precio venta",
-                min_value=0.0,
-                step=1.0,
-                value=float(form_source.sale_price or 0.0) if form_source else 0.0,
-                key=f"sale_price_{form_suffix}",
-            )
-            notes = st.text_area(
-                "Notas internas",
-                value=form_source.notes if form_source and form_source.notes else "",
-                key=f"notes_{form_suffix}",
-            )
-
-        photos = st.file_uploader(
-            "Fotos nuevas de la pieza" if editing else "Fotos de la pieza",
-            type=["jpg", "jpeg", "png", "webp"],
-            accept_multiple_files=True,
-            key=f"photos_{form_suffix}",
+    with st.expander("Características, medidas y organización"):
+        secondary = st.text_area(
+            "Minerales secundarios", val("secondary_minerals"), key=prefix + "secondary"
+        )
+        features = st.text_area(
+            "Características especiales",
+            val("special_features"),
+            key=prefix + "features",
+        )
+        a, b = st.columns(2)
+        weight = a.number_input(
+            "Peso (g)",
+            min_value=0.0,
+            value=val("weight_g", None),
+            format="%.3f",
+            key=prefix + "weight",
+        )
+        dimensions = b.text_input(
+            "Dimensiones (mm)",
+            val("dimensions"),
+            placeholder="45 × 38 × 20",
+            max_chars=120,
+            key=prefix + "dimensions",
+        )
+        storage = a.text_input(
+            "Ubicación privada",
+            val("storage"),
+            placeholder="Vitrina, caja o estante",
+            max_chars=160,
+            key=prefix + "storage",
+        )
+        album = b.text_input(
+            "Colección", val("album"), max_chars=120, key=prefix + "album"
+        )
+        featured = a.checkbox(
+            "Destacar en inicio",
+            value=bool(item and item.featured),
+            key=prefix + "featured",
+        )
+        favorite = b.checkbox(
+            "Favorita", value=bool(item and item.favorite), key=prefix + "favorite"
         )
 
-        submitted = st.form_submit_button("Guardar cambios" if editing else "Guardar pieza")
+    with st.expander("Compra, venta y notas privadas"):
+        a, b = st.columns(2)
+        provider = a.text_input(
+            "Proveedor / origen adquisición",
+            val("acquisition_source"),
+            max_chars=255,
+            key=prefix + "provider",
+        )
+        acquired = b.date_input(
+            "Fecha de adquisición",
+            val("acquisition_date", None),
+            min_value=date(1800, 1, 1),
+            key=prefix + "acquired",
+        )
+        buy = a.number_input(
+            "Precio compra",
+            min_value=0.0,
+            value=val("purchase_price", None),
+            step=1.0,
+            key=prefix + "buy",
+        )
+        sell = b.number_input(
+            "Precio venta",
+            min_value=0.0,
+            value=val("sale_price", None),
+            step=1.0,
+            key=prefix + "sell",
+        )
+        sold = a.checkbox("Vendido", val("sold", False), key=prefix + "sold")
+        sold_at = (
+            b.date_input(
+                "Fecha venta",
+                val("sold_at", None),
+                min_value=date(1800, 1, 1),
+                key=prefix + "sold_at",
+            )
+            if sold
+            else None
+        )
+        link = st.text_input(
+            "Link de compra / anuncio",
+            val("purchase_link"),
+            max_chars=800,
+            key=prefix + "link",
+            help="Este enlace se mostrará en la ficha pública.",
+        )
+        notes = st.text_area("Notas internas", val("notes"), key=prefix + "notes")
 
-    if editing and item:
-        render_delete_item_panel(db, item)
-
-    if submitted:
-        mineral = mineral_by_name[mineral_name]
-        mindat_locality_id = None
-        latitude = None
-        longitude = None
-
-        if creating_locality:
-            try:
-                mindat_locality_id = parse_optional_positive_int(
-                    mindat_locality_id_text,
-                    "ID localidad Mindat",
+    remember()
+    st.caption(
+        "Autoguardado en esta sesión. Para continuar en otro dispositivo, guarda un borrador."
+    )
+    a, b, c = st.columns(3)
+    publish = a.button(
+        "Guardar cambios"
+        if item and item.published
+        else "Publicar pieza"
+        if item
+        else "Guardar pieza",
+        type="primary",
+        width="stretch",
+    )
+    more = b.button("Guardar y repetir datos", width="stretch") if not item else False
+    draft = c.button(
+        "Guardar borrador" if not item or not item.published else "Pasar a borrador",
+        width="stretch",
+    )
+    if publish or more or draft:
+        created, removed = [], []
+        try:
+            if not mineral or not mineral.strip() or len(mineral.strip()) > 160:
+                raise ValueError(
+                    "Indica un mineral o material de hasta 160 caracteres."
                 )
-                latitude = parse_coordinate(latitude_text, "Latitud", -90, 90)
-                longitude = parse_coordinate(longitude_text, "Longitud", -180, 180)
-            except ValueError as exc:
-                st.error(str(exc))
-                st.stop()
-            locality_name, mine, region, country, latitude, longitude = enrich_locality_from_mindat(
-                mindat_locality_id,
-                locality_name,
+            if link.strip() and (
+                urlparse(link.strip()).scheme not in {"https", "http"}
+                or not urlparse(link.strip()).hostname
+            ):
+                raise ValueError("Introduce un enlace http o https válido.")
+            mid = parse_optional_positive_int(mindat, "ID Mindat")
+            latitude = parse_coordinate(lat, "Latitud", -90, 90)
+            longitude = parse_coordinate(lon, "Longitud", -180, 180)
+            if (latitude is None) != (longitude is None):
+                raise ValueError("Introduce la latitud y la longitud juntas.")
+            place, mine, region, country, latitude, longitude = (
+                enrich_locality_from_mindat(
+                    mid, place, mine, region, country, latitude, longitude
+                )
+            )
+            ref = db.scalar(
+                select(MineralSpecies).where(
+                    func.lower(MineralSpecies.name) == func.lower(mineral.strip())
+                )
+            )
+            if ref is None:
+                ref = MineralSpecies(name=mineral.strip())
+                db.add(ref)
+            if not item:
+                item = CollectionItem(item_code=reserve_code(db))
+                db.add(item)
+            item.mineral = ref
+            item.item_type = kind
+            item.published = not draft
+            item.weight_g, item.favorite, item.featured = weight, favorite, featured
+            item.acquisition_date, item.sold, item.sold_at = acquired, sold, sold_at
+            item.purchase_price, item.sale_price = buy, sell
+            for attr, value in dict(
+                display_name=name,
+                secondary_minerals=secondary,
+                special_features=features,
+                acquisition_source=provider,
+                purchase_link=link,
+                notes=notes,
+                dimensions=dimensions,
+                storage=storage,
+                album=album,
+            ).items():
+                setattr(item, attr, clean_text(value))
+            apply_locality(
+                db,
+                item,
+                existing,
+                mid,
+                place,
                 mine,
                 region,
                 country,
                 latitude,
                 longitude,
             )
-            if (latitude is None) != (longitude is None):
-                st.error("Para ubicar la pieza en el mapa, rellena latitud y longitud.")
-                st.stop()
-
-        if editing:
-            if not item:
-                st.error("Selecciona una pieza para editar.")
-                st.stop()
-
-            try:
-                apply_item_values(
-                    db,
-                    item,
-                    mineral,
-                    selected_item_type,
-                    display_name,
-                    secondary_minerals,
-                    special_features,
-                    sold,
-                    sold_at,
-                    purchase_link,
-                    existing_locality,
-                    mindat_locality_id,
-                    locality_name,
-                    mine,
-                    region,
-                    country,
-                    latitude,
-                    longitude,
-                    acquisition_source,
-                    purchase_price,
-                    sale_price,
-                    notes,
-                )
-                current_images = ordered_images(item)
-                saved_paths = save_uploaded_images(item.item_code, photos, start_index=len(item.images))
-                for i, path in enumerate(saved_paths):
-                    db.add(
-                        ItemImage(
-                            item=item,
-                            file_path=path,
-                            is_cover=False,
-                            sort_order=len(current_images) + i + 1,
-                        )
-                    )
-                normalize_image_order(item)
-
-                db.commit()
-            except IntegrityError:
-                db.rollback()
-                st.error("No se pudieron guardar los cambios por un conflicto de datos.")
-                st.stop()
-            except ImageUploadError as exc:
-                db.rollback()
+            apply_photos(item, plan, created, removed)
+            record(db, item, "Borrador" if draft else "Edición" if editing else "Alta")
+            saved = item.item_code
+            db.commit()
+        except (ValueError, OSError, SQLAlchemyError) as exc:
+            db.rollback()
+            delete_uploaded_images(created)
+            if isinstance(exc, ValueError):
                 st.error(str(exc))
-                st.stop()
-
-            st.session_state["selected_item_code"] = item.item_code
-            st.session_state["editing_item_code"] = item.item_code
-            updated_message = (
-                f"Pieza {item.item_code} actualizada con {len(saved_paths)} foto(s) nueva(s)."
+            elif isinstance(exc, IntegrityError):
+                st.error(
+                    "Conflicto de datos. Revisa las referencias y vuelve a guardar."
+                )
+            else:
+                logging.exception("Fallo al guardar pieza")
+                st.error(
+                    "No se pudo guardar. Comprueba el almacenamiento y la base de datos."
+                )
+            st.stop()
+        _, failures = delete_uploaded_images(removed)
+        if failures:
+            state["file_warning"] = (
+                "Hay archivos pendientes de limpiar. Revisa el inventario."
             )
-            if creating_locality and item.locality_id:
-                st.session_state[pending_locality_choice_key] = locality_option_value(
-                    item.locality_id
-                )
-                st.session_state["item_updated_message"] = updated_message
-                st.rerun()
-            st.success(updated_message)
+        clear_editor()
+        state["editor_message"] = f"Pieza {saved} " + (
+            "guardada como borrador."
+            if draft
+            else "actualizada."
+            if editing
+            else "guardada. El formulario ya está listo para la siguiente alta."
+        )
+        if editing:
+            state["editing_item_code"] = saved
         else:
-            saved_item_code = None
-            saved_paths = []
+            state["next_template"] = saved if more else EMPTY_ITEM_TEMPLATE_OPTION
+        st.rerun()
 
-            for attempt in range(3):
-                try:
-                    item_code = generate_next_item_code(db)
-                    new_item = CollectionItem(item_code=item_code.strip(), sold=sold)
-                    db.add(new_item)
-                    apply_item_values(
-                        db,
-                        new_item,
-                        mineral,
-                        selected_item_type,
-                        display_name,
-                        secondary_minerals,
-                        special_features,
-                        sold,
-                        sold_at,
-                        purchase_link,
-                        existing_locality,
-                        mindat_locality_id,
-                        locality_name,
-                        mine,
-                        region,
-                        country,
-                        latitude,
-                        longitude,
-                        acquisition_source,
-                        purchase_price,
-                        sale_price,
-                        notes,
-                    )
-                    db.flush()
-
-                    saved_paths = save_uploaded_images(new_item.item_code, photos)
-                    for i, path in enumerate(saved_paths):
-                        db.add(
-                            ItemImage(
-                                item=new_item,
-                                file_path=path,
-                                is_cover=(i == 0),
-                                sort_order=i + 1,
-                            )
-                        )
-
-                    db.commit()
-                    saved_item_code = new_item.item_code
-                    break
-                except IntegrityError:
-                    db.rollback()
-                    if attempt == 2:
-                        st.error("No se pudo reservar un ID automático. Vuelve a guardar la pieza.")
-                        st.stop()
-                except ImageUploadError as exc:
-                    db.rollback()
-                    st.error(str(exc))
-                    st.stop()
-
-            if saved_item_code:
-                st.session_state["selected_item_code"] = saved_item_code
-                st.session_state.pop("editing_item_code", None)
-                st.session_state[NEW_ITEM_SAVED_MESSAGE_KEY] = (
-                    f"Pieza {saved_item_code} guardada con {len(saved_paths)} foto(s). "
-                    "El formulario ya esta listo para la siguiente alta."
-                )
-                st.session_state[RESET_NEW_ITEM_FORM_KEY] = True
+    if item:
+        if item.published and st.button("Abrir ficha pública"):
+            switch_to_item(item.item_code)
+        with st.expander("Retirar pieza"):
+            confirm = st.checkbox(
+                f"Enviar {item.item_code} a la papelera durante 30 días",
+                key=prefix + "remove",
+            )
+            if st.button("Mover a la papelera", disabled=not confirm):
+                item.deleted_at = utc_now()
+                record(db, item, "Papelera")
+                db.commit()
+                clear_editor()
+                state["next_template"] = EMPTY_ITEM_TEMPLATE_OPTION
                 st.rerun()
+    elif st.button("Descartar formulario"):
+        clear_editor()
+        state["next_template"] = EMPTY_ITEM_TEMPLATE_OPTION
+        st.rerun()
 finally:
     db.close()

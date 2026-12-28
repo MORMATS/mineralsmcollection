@@ -4,21 +4,33 @@ from collections.abc import Iterable
 from io import BytesIO
 import re
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from uuid import uuid4
+from dataclasses import dataclass
+import hashlib
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps
+from pillow_heif import register_heif_opener
 
 from src.db import UPLOAD_DIR
 from src.settings import get_int_setting
 
 
-MAX_UPLOAD_MB = get_int_setting("IMAGE_MAX_UPLOAD_MB", 10)
-MAX_IMAGE_PIXELS = get_int_setting("IMAGE_MAX_PIXELS", 20_000_000)
+register_heif_opener()
+
+MAX_UPLOAD_MB = get_int_setting("IMAGE_MAX_UPLOAD_MB", 30)
+MAX_IMAGE_PIXELS = get_int_setting("IMAGE_MAX_PIXELS", 64_000_000)
 THUMBNAIL_SIZE = (
-    get_int_setting("IMAGE_MAX_WIDTH", 1600),
-    get_int_setting("IMAGE_MAX_HEIGHT", 1600),
+    get_int_setting("IMAGE_MAX_WIDTH", 2560),
+    get_int_setting("IMAGE_MAX_HEIGHT", 2560),
 )
-ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP"}
+ALLOWED_FORMATS = {
+    "JPEG": "jpg",
+    "PNG": "png",
+    "WEBP": "webp",
+    "HEIF": "heic",
+    "AVIF": "avif",
+}
+EXTENSIONS = ["jpg", "jpeg", "jfif", "png", "webp", "heic", "heif", "avif"]
 
 
 class ImageUploadError(ValueError):
@@ -35,12 +47,22 @@ def safe_slug(value: str) -> str:
 def resolve_uploaded_path(file_path: str) -> Path | None:
     storage_root = UPLOAD_DIR.parent.resolve()
     upload_root = UPLOAD_DIR.resolve()
-    path = (storage_root / file_path).resolve()
+    relative = Path(file_path.replace("\\", "/"))
+    if relative.parts and relative.parts[0] == "uploads":
+        relative = Path(upload_root.name, *relative.parts[1:])
+    path = (storage_root / relative).resolve()
     try:
         path.relative_to(upload_root)
     except ValueError:
         return None
     return path
+
+
+def public_photo(file_path: str) -> Path | None:
+    path = resolve_uploaded_path(file_path)
+    if path and ".originals" not in path.relative_to(UPLOAD_DIR.resolve()).parts:
+        return path
+    return None
 
 
 def delete_uploaded_images(file_paths: Iterable[str]) -> tuple[int, list[str]]:
@@ -63,7 +85,9 @@ def delete_uploaded_images(file_paths: Iterable[str]) -> tuple[int, list[str]]:
         except OSError as exc:
             failures.append(f"{file_path}: {exc}")
 
-    for parent_dir in sorted(parent_dirs, key=lambda path: len(path.parts), reverse=True):
+    for parent_dir in sorted(
+        parent_dirs, key=lambda path: len(path.parts), reverse=True
+    ):
         try:
             parent_dir.relative_to(upload_root)
         except ValueError:
@@ -77,49 +101,89 @@ def delete_uploaded_images(file_paths: Iterable[str]) -> tuple[int, list[str]]:
     return deleted_count, failures
 
 
-def save_uploaded_images(item_code: str, uploaded_files, start_index: int = 0) -> list[str]:
-    paths: list[str] = []
-    item_dir = UPLOAD_DIR / safe_slug(item_code)
-    item_dir.mkdir(parents=True, exist_ok=True)
+@dataclass
+class Photo:
+    file_path: str
+    original_path: str
+    digest: str
 
+
+def decode(content, name, size=THUMBNAIL_SIZE, rotation=0, crop="Original"):
+    if len(content) > MAX_UPLOAD_MB * 1024**2:
+        raise ImageUploadError(f"{name} supera el límite de {MAX_UPLOAD_MB} MB.")
     try:
-        for index, uploaded in enumerate(uploaded_files or [], start=start_index + 1):
-            content = bytes(uploaded.getbuffer())
-            max_bytes = MAX_UPLOAD_MB * 1024 * 1024
-            if len(content) > max_bytes:
-                raise ImageUploadError(f"{uploaded.name} supera el limite de {MAX_UPLOAD_MB} MB.")
+        with Image.open(BytesIO(content)) as source:
+            if source.format not in ALLOWED_FORMATS:
+                raise ImageUploadError(f"Formato no admitido en {name}.")
+            if source.width * source.height > MAX_IMAGE_PIXELS:
+                raise ImageUploadError(
+                    f"{name} supera los {MAX_IMAGE_PIXELS / 1e6:g} megapíxeles."
+                )
+            ext = ALLOWED_FORMATS[source.format]
+            source.thumbnail(size, Image.Resampling.LANCZOS)
+            photo = ImageOps.exif_transpose(source)
+            if rotation:
+                photo = photo.rotate(-rotation, expand=True)
+            if crop != "Original":
+                ratio = {"1:1": 1, "4:3": 4 / 3, "3:4": 3 / 4, "16:9": 16 / 9}[crop]
+                w, h = photo.size
+                photo = ImageOps.fit(
+                    photo,
+                    (
+                        max(1, min(w, round(h * ratio))),
+                        max(1, min(h, round(w / ratio))),
+                    ),
+                )
+            photo = photo.convert(
+                "RGBA"
+                if "A" in photo.getbands() or "transparency" in photo.info
+                else "RGB"
+            )
+            photo.info.clear()
+            return photo, ext
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+        raise ImageUploadError(
+            f"{name} no es una imagen válida o está dañada."
+        ) from exc
 
-            try:
-                with Image.open(BytesIO(content)) as probe:
-                    image_format = probe.format
-                    width, height = probe.size
-                    probe.verify()
-            except (UnidentifiedImageError, OSError) as exc:
-                raise ImageUploadError(f"{uploaded.name} no es una imagen valida.") from exc
 
-            if image_format not in ALLOWED_FORMATS:
-                raise ImageUploadError(f"{uploaded.name} usa un formato no permitido.")
-            if width * height > MAX_IMAGE_PIXELS:
-                raise ImageUploadError(f"{uploaded.name} tiene demasiados pixeles.")
-
-            dest = item_dir / f"{safe_slug(item_code)}-{index}.webp"
-            with Image.open(BytesIO(content)) as img:
-                img.thumbnail(THUMBNAIL_SIZE)
-                if img.mode not in ("RGB", "RGBA"):
-                    img = img.convert("RGB")
-
-                with NamedTemporaryFile("wb", dir=item_dir, delete=False, suffix=".tmp") as tmp:
-                    tmp_path = Path(tmp.name)
-                    img.save(tmp, format="WEBP", quality=88, method=6)
-
-            tmp_path.replace(dest)
-            paths.append(str(dest.relative_to(UPLOAD_DIR.parent)))
+def save_photo(item_code, uploaded, rotation=0, crop="Original"):
+    content = uploaded.getbuffer()
+    photo, ext = decode(content, uploaded.name, rotation=rotation, crop=crop)
+    folder = UPLOAD_DIR / safe_slug(item_code)
+    originals = UPLOAD_DIR / ".originals" / safe_slug(item_code)
+    folder.mkdir(parents=True, exist_ok=True)
+    originals.mkdir(parents=True, exist_ok=True)
+    token = uuid4().hex
+    target, original = folder / (token + ".webp"), originals / (token + "." + ext)
+    try:
+        original.write_bytes(content)
+        photo.save(target, format="WEBP", quality=89, method=4)
+        return Photo(
+            target.relative_to(UPLOAD_DIR.parent).as_posix(),
+            original.relative_to(UPLOAD_DIR.parent).as_posix(),
+            hashlib.sha256(content).hexdigest(),
+        )
     except Exception:
-        for saved_path in paths:
-            try:
-                (UPLOAD_DIR.parent / saved_path).unlink(missing_ok=True)
-            except OSError:
-                pass
+        target.unlink(missing_ok=True)
+        original.unlink(missing_ok=True)
         raise
 
-    return paths
+
+def save_uploaded_images(
+    item_code: str, uploaded_files, start_index: int = 0
+) -> list[str]:
+    saved = []
+    try:
+        for upload in uploaded_files or ():
+            saved.append(save_photo(item_code, upload))
+        return [p.file_path for p in saved]
+    except Exception:
+        delete_uploaded_images(
+            path for p in saved for path in (p.file_path, p.original_path)
+        )
+        raise
+
+
+def image_files(image):
+    return [p for p in (image.file_path, image.original_path) if p]

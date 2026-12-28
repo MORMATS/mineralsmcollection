@@ -1,14 +1,16 @@
 from pathlib import Path
+from src.image_utils import public_photo
 import logging
 
 import streamlit as st
 from sqlalchemy import or_, select
 
+from src.crud import visible_items, load_gallery
 from src.auth import admin_unlocked
-from src.db import UPLOAD_DIR, get_session
+from src.db import get_session
 from src.item_images import ordered_images
 from src.mindat_api import MindatConfigError, upsert_mindat_mineral
-from src.models import MineralSpecies
+from src.models import MineralSpecies, CollectionItem
 from src.navigation import switch_to_item
 from src.settings import is_production
 from src.ui import (
@@ -29,8 +31,8 @@ def item_label(item) -> str:
 
 def cover_image_path(item) -> Path | None:
     for image in ordered_images(item):
-        path = UPLOAD_DIR.parent / image.file_path
-        if path.exists():
+        path = public_photo(image.file_path)
+        if path and path.is_file():
             return path
     return None
 
@@ -49,7 +51,12 @@ try:
         "Filtra por nombre, fórmula, color, categoría o descripción.",
     )
     with st.container(border=True):
-        query = st.text_input("Buscar mineral", placeholder="Nombre, fórmula, color, descripción...")
+        query = st.text_input(
+            "Buscar mineral",
+            live="300ms",
+            max_chars=200,
+            placeholder="Nombre, fórmula, color, descripción...",
+        )
 
     stmt = select(MineralSpecies).order_by(MineralSpecies.name)
     if query:
@@ -71,20 +78,30 @@ try:
 
     mineral_names = [mineral.name for mineral in minerals]
     default_name = st.session_state.get("selected_mineral_name")
-    default_index = mineral_names.index(default_name) if default_name in mineral_names else 0
+    default_index = (
+        mineral_names.index(default_name) if default_name in mineral_names else 0
+    )
     selected_name = st.selectbox("Mineral", mineral_names, index=default_index)
     mineral = next(item for item in minerals if item.name == selected_name)
     st.session_state["selected_mineral_name"] = selected_name
 
+    related_items = load_gallery(
+        db,
+        select(CollectionItem)
+        .where(visible_items(), CollectionItem.mineral_id == mineral.id)
+        .order_by(CollectionItem.created_at.desc()),
+    )
     render_metric_cards(
         [
-            ("Piezas", len(mineral.items), "En la colección"),
+            ("Piezas", len(related_items), "En la colección"),
             ("Mindat ID", mineral.mindat_id or "-", "Referencia externa"),
             ("Datos API", "Sí" if mineral.api_raw_json else "No", "Enriquecimiento"),
         ]
     )
 
-    if admin_unlocked() and st.button("Actualizar este mineral desde Mindat", use_container_width=True):
+    if admin_unlocked() and st.button(
+        "Actualizar este mineral desde Mindat", width="stretch"
+    ):
         try:
             updated, message = upsert_mindat_mineral(db, mineral.name)
         except MindatConfigError as exc:
@@ -104,8 +121,7 @@ try:
 
     render_mineral_wiki(mineral)
 
-    if mineral.items:
-        related_items = sorted(mineral.items, key=lambda item: item.created_at, reverse=True)
+    if related_items:
         render_section_heading(
             "Piezas de tu colección",
             "Ejemplares vinculados a este mineral.",
@@ -127,7 +143,7 @@ try:
                     if st.button(
                         "Ver ficha",
                         key=f"wiki_item_{item.id}",
-                        use_container_width=True,
+                        width="stretch",
                     ):
                         switch_to_item(item.item_code)
 

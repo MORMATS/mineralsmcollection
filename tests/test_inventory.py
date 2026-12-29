@@ -168,3 +168,33 @@ def test_only_expired_trash_is_purged(database):
     assert db.scalars(
         select(CollectionItem.item_code).order_by(CollectionItem.id)
     ).all() == ["MIN-0001", "MIN-0002", "MIN-0003"]
+
+
+def test_phone_multi_image_jpeg_preserves_original_and_uses_primary(database):
+    buf = BytesIO()
+    primary = Image.new("RGB", (800, 600), "red")
+    auxiliary = Image.new("RGB", (200, 150), "black")
+    primary.save(buf, "MPO", save_all=True, append_images=[auxiliary])
+    with Image.open(buf) as image:
+        assert image.format == "MPO"
+    data = upload(buf.getvalue(), "IMG_2789.jpeg")
+    preview, ext = image_utils.decode(data.getbuffer(), data.name, (360, 360))
+    assert preview.size == (360, 270) and ext == "jpg"
+    saved = image_utils.save_photo("MIN-2789", data)
+    assert (
+        image_utils.resolve_uploaded_path(saved.original_path).read_bytes()
+        == buf.getvalue()
+    )
+    with Image.open(image_utils.resolve_uploaded_path(saved.file_path)) as result:
+        assert result.size == (800, 600)
+        assert result.getpixel((10, 10))[0] > 240
+
+
+def test_photo_errors_keep_specific_reason(monkeypatch):
+    monkeypatch.setattr(image_utils, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(image_utils.ImageUploadError, match="megapíxeles"):
+        image_utils.decode(photo().getbuffer(), "IMG_2790.jpeg")
+    with pytest.raises(image_utils.ImageUploadError, match="vacío"):
+        image_utils.decode(b"", "empty.jpeg")
+    with pytest.raises(image_utils.ImageUploadError, match="Formato no admitido"):
+        image_utils.decode(photo("GIF").getbuffer(), "fake.jpeg")

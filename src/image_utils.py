@@ -8,7 +8,7 @@ from uuid import uuid4
 from dataclasses import dataclass
 import hashlib
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, JpegImagePlugin
 from pillow_heif import register_heif_opener
 
 from src.db import UPLOAD_DIR
@@ -108,11 +108,24 @@ class Photo:
     digest: str
 
 
+def _open_primary(content):
+    # Some phone JPEGs include a second image (e.g. an HDR gain map).
+    # Decode the primary JPEG directly, ignoring the auxiliary MPF directory.
+    stream = BytesIO(content)
+    if content[:3] == b"\xff\xd8\xff":
+        return JpegImagePlugin.JpegImageFile(stream)
+    return Image.open(stream)
+
+
 def decode(content, name, size=THUMBNAIL_SIZE, rotation=0, crop="Original"):
     if len(content) > MAX_UPLOAD_MB * 1024**2:
         raise ImageUploadError(f"{name} supera el límite de {MAX_UPLOAD_MB} MB.")
+    if not content:
+        raise ImageUploadError(
+            f"{name} llegó vacío. Descarga el original en el móvil y vuelve a subirlo."
+        )
     try:
-        with Image.open(BytesIO(content)) as source:
+        with _open_primary(content) as source:
             if source.format not in ALLOWED_FORMATS:
                 raise ImageUploadError(f"Formato no admitido en {name}.")
             if source.width * source.height > MAX_IMAGE_PIXELS:
@@ -141,7 +154,21 @@ def decode(content, name, size=THUMBNAIL_SIZE, rotation=0, crop="Original"):
             )
             photo.info.clear()
             return photo, ext
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError) as exc:
+    except ImageUploadError:
+        raise
+    except Image.DecompressionBombError as exc:
+        raise ImageUploadError(
+            f"{name} supera el límite de resolución segura."
+        ) from exc
+    except (OSError, ValueError, SyntaxError) as exc:
+        if content[:3] == b"\xff\xd8\xff":
+            raise ImageUploadError(
+                f"No se pudo leer el JPEG {name}. Comprueba que se descargó completo o exporta una copia en JPEG estándar."
+            ) from exc
+        if content[4:8] == b"ftyp":
+            raise ImageUploadError(
+                f"No se pudo decodificar {name}. Comprueba que es una foto HEIC o AVIF y no un vídeo."
+            ) from exc
         raise ImageUploadError(
             f"{name} no es una imagen válida o está dañada."
         ) from exc
